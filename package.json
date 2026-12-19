@@ -1,0 +1,35 @@
+{
+  "name": "ravendevtrace",
+  "version": "0.1.0",
+  "description": "Your AI agent's work, with receipts. Local-first, hash-chained audit trail for AI-assisted development.",
+  "type": "module",
+  "bin": {
+    "ravendevtrace": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/cli.ts",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "ai",
+    "audit",
+    "claude-code",
+    "agent",
+    "traceability"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^3.2.7"
+  }
+}
