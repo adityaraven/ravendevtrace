@@ -1,0 +1,160 @@
+import fs from "node:fs";
+import path from "node:path";
+import { initProject, isInitialized, sessionFile, sessionsDir } from "./store/project.js";
+import { appendEvent, verifyChain } from "./store/chain.js";
+import { EVENT_TYPES, isEventType } from "./schema/events.js";
+
+export interface CliIO {
+  cwd?: string;
+  out?: (line: string) => void;
+  err?: (line: string) => void;
+}
+
+const HELP = `ravendevtrace — your AI agent's work, with receipts.
+
+Usage:
+  ravendevtrace init [--track]                     Create .ravendevtrace/ and add it to .gitignore
+  ravendevtrace log --type <type> --data <json> [--session <id>]
+                                              Append a hash-chained event to a session
+  ravendevtrace verify [file]                      Verify hash chain(s); exit 1 on tampering
+
+Event types:
+  ${EVENT_TYPES.join(", ")}
+`;
+
+function parseFlags(args: string[]): { _: string[]; flags: Record<string, string | boolean> } {
+  const out: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        flags[key] = next;
+        i++;
+      } else {
+        flags[key] = true;
+      }
+    } else {
+      out.push(a);
+    }
+  }
+  return { _: out, flags };
+}
+
+function cmdInit(flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void): number {
+  const res = initProject(cwd, { track: flags.track === true });
+  out(res.created ? "Initialized .ravendevtrace/ (sessions stored locally, redacted before disk)." : ".ravendevtrace/ already initialized.");
+  return 0;
+}
+
+function cmdLog(flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void, err: (s: string) => void): number {
+  if (!isInitialized(cwd)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return 1;
+  }
+  const type = flags.type;
+  if (typeof type !== "string" || type.length === 0) {
+    err("Missing --type <event-type>.");
+    return 2;
+  }
+  if (!isEventType(type)) {
+    err(`Unknown event type: ${type}. Valid: ${EVENT_TYPES.join(", ")}`);
+    return 2;
+  }
+  const rawData = flags.data;
+  let data: Record<string, unknown>;
+  if (rawData === undefined) {
+    data = {};
+  } else if (typeof rawData !== "string") {
+    err("--data must be a JSON string.");
+    return 2;
+  } else {
+    try {
+      const parsed = JSON.parse(rawData);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        err("--data must be a JSON object.");
+        return 2;
+      }
+      data = parsed as Record<string, unknown>;
+    } catch {
+      err("--data is not valid JSON.");
+      return 2;
+    }
+  }
+  const session = typeof flags.session === "string" && flags.session.length ? flags.session : "default";
+  const file = sessionFile(cwd, session);
+  const ev = appendEvent(file, { session, type, data });
+  out(`seq=${ev.seq} hash=${ev.hash.slice(0, 12)} session=${session} type=${type}`);
+  return 0;
+}
+
+function cmdVerify(args: string[], cwd: string, out: (s: string) => void, err: (s: string) => void): number {
+  let files: string[];
+  if (args.length > 0) {
+    files = [path.resolve(cwd, args[0])];
+    if (!fs.existsSync(files[0])) {
+      err(`File not found: ${args[0]}`);
+      return 1;
+    }
+  } else {
+    if (!isInitialized(cwd)) {
+      err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+      return 1;
+    }
+    const dir = sessionsDir(cwd);
+    files = fs.existsSync(dir)
+      ? fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort().map((f) => path.join(dir, f))
+      : [];
+  }
+
+  let failed = 0;
+  if (files.length === 0) {
+    out("OK (no sessions yet)");
+    return 0;
+  }
+  for (const f of files) {
+    const res = verifyChain(f);
+    const name = path.basename(f);
+    if (res.ok) {
+      out(`OK   ${name} (${res.count} event${res.count === 1 ? "" : "s"})`);
+    } else {
+      failed++;
+      err(`FAIL ${name} at line ${res.line}: ${res.reason}${res.detail ? ` (${res.detail})` : ""}`);
+    }
+  }
+  return failed === 0 ? 0 : 1;
+}
+
+export function run(args: string[], io: CliIO = {}): number {
+  const cwd = io.cwd ?? process.cwd();
+  const out = io.out ?? ((s: string) => console.log(s));
+  const err = io.err ?? ((s: string) => console.error(s));
+
+  const { _: positional, flags } = parseFlags(args);
+  const cmd = positional[0];
+
+  if (!cmd || cmd === "help" || flags.help === true) {
+    out(HELP);
+    return 0;
+  }
+
+  try {
+    switch (cmd) {
+      case "init":
+        return cmdInit(flags, cwd, out);
+      case "log":
+        return cmdLog(flags, cwd, out, err);
+      case "verify":
+        return cmdVerify(positional.slice(1), cwd, out, err);
+      default:
+        err(`Unknown command: ${cmd}\n`);
+        out(HELP);
+        return 2;
+    }
+  } catch (e) {
+    err(`ravendevtrace: ${(e as Error).message}`);
+    return 1;
+  }
+}
