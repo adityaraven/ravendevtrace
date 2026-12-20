@@ -5,6 +5,9 @@ import { appendEvent, verifyChain } from "./store/chain.js";
 import { EVENT_TYPES, isEventType } from "./schema/events.js";
 import { installClaudeCodeHooks } from "./adapters/install.js";
 import { handleClaudeCodeHook } from "./adapters/claude-code.js";
+import { listSessions, resolveSession, sessionExists, loadSessionEvents } from "./store/sessions.js";
+import { analyzeScope, hasHighFinding } from "./detectors/scope.js";
+import type { ChainedEvent } from "./schema/events.js";
 
 export interface CliIO {
   cwd?: string;
@@ -32,6 +35,10 @@ Usage:
                                               Append a hash-chained event to a session
   ravendevtrace verify [file]                 Verify hash chain(s); exit 1 on tampering
   ravendevtrace hook <agent>                  Read a hook payload from stdin and record it (fail-open)
+  ravendevtrace show [session] [--last] [--json]
+                                              Show a session timeline (defaults to the newest session)
+  ravendevtrace scope [session] [--last] [--task <text>] [--json]
+                                              Detect unexpected changes; exit 2 on a high finding
 
 Event types:
   ${EVENT_TYPES.join(", ")}
@@ -183,6 +190,137 @@ function cmdHook(args: string[], cwd: string, io: CliIO, err: (s: string) => voi
   return 0; // always fail-open
 }
 
+function summarizeEvent(e: ChainedEvent): string {
+  const d = e.data;
+  const p = typeof d.path === "string" ? d.path : "";
+  switch (e.type) {
+    case "task.start": {
+      const bits = [String(d.prompt ?? "")];
+      if (typeof d.agent === "string") bits.push(`[${d.agent}${typeof d.model === "string" ? ` · ${d.model}` : ""}]`);
+      return bits.join(" ");
+    }
+    case "task.stop": {
+      const reason = typeof d.reason === "string" ? d.reason : "stop";
+      return typeof d.lastMessage === "string" ? `${reason} — ${String(d.lastMessage).slice(0, 140)}` : reason;
+    }
+    case "tool.pre":
+    case "tool.post": {
+      const bits: string[] = [String(d.tool ?? "tool")];
+      if (p) bits.push(p);
+      if (typeof d.cmd === "string") bits.push(`$ ${d.cmd}`);
+      if (e.type === "tool.post") {
+        if (d.ok === false) bits.push("FAILED");
+        if (typeof d.durationMs === "number") bits.push(`${d.durationMs}ms`);
+      }
+      return bits.join(" ");
+    }
+    case "file.read":
+      return p;
+    case "file.write": {
+      const bits = [p];
+      if (typeof d.additions === "number" || typeof d.deletions === "number") {
+        bits.push(`+${d.additions ?? 0}/-${d.deletions ?? 0}`);
+      }
+      if (d.edit === true) bits.push("(edit)");
+      if (typeof d.bytes === "number") bits.push(`${d.bytes}B`);
+      return bits.join(" ");
+    }
+    case "file.delete":
+      return p;
+    case "command.run": {
+      const exit = typeof d.exitCode === "number" ? `exit ${d.exitCode}` : "exit ?";
+      return `$ ${String(d.cmd ?? "")} (${exit})`;
+    }
+    case "claim":
+      return String(d.text ?? "");
+    case "decision": {
+      const status = typeof d.status === "string" ? d.status : "";
+      const text = String(d.text ?? "");
+      const reason = typeof d.reason === "string" && d.reason ? ` — ${d.reason}` : "";
+      return `${status} ${text}${reason}`.trim();
+    }
+    case "approval":
+      return `by ${String(d.by ?? "unknown")}`;
+    default:
+      return "";
+  }
+}
+
+function cmdShow(args: string[], flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void, err: (s: string) => void): number {
+  if (!isInitialized(cwd)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return 1;
+  }
+  const explicit = args[0];
+  const session = resolveSession(cwd, explicit);
+  if (!session) {
+    err("No sessions recorded yet. Run an agent session with hooks installed, or `ravendevtrace log ...`.");
+    return 1;
+  }
+  if (!sessionExists(cwd, session)) {
+    err(`No such session: ${session}`);
+    return 1;
+  }
+
+  const events = loadSessionEvents(cwd, session);
+  const verified = verifyChain(sessionFile(cwd, session));
+
+  if (flags.json === true) {
+    out(JSON.stringify({ session, verified: verified.ok, verify: verified, events }, null, 2));
+    return 0;
+  }
+
+  out(`Session: ${session}`);
+  if (verified.ok) {
+    out(`chain OK (${verified.count} event${verified.count === 1 ? "" : "s"})`);
+  } else {
+    out(`chain FAIL at line ${verified.line}: ${verified.reason}${verified.detail ? ` (${verified.detail})` : ""}`);
+  }
+  out("");
+  for (const e of events) {
+    const summary = summarizeEvent(e);
+    out(`#${e.seq}  ${e.type.padEnd(11)}  ${summary}`);
+  }
+  return 0;
+}
+
+function cmdScope(args: string[], flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void, err: (s: string) => void): number {
+  if (!isInitialized(cwd)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return 1;
+  }
+  const explicit = args[0];
+  const session = resolveSession(cwd, explicit);
+  if (!session) {
+    err("No sessions recorded yet.");
+    return 1;
+  }
+  if (!sessionExists(cwd, session)) {
+    err(`No such session: ${session}`);
+    return 1;
+  }
+
+  const events = loadSessionEvents(cwd, session);
+  const task = typeof flags.task === "string" ? flags.task : undefined;
+  const findings = analyzeScope(events, { cwd, task });
+
+  if (flags.json === true) {
+    out(JSON.stringify(findings, null, 2));
+  } else if (findings.length === 0) {
+    out(`No unexpected changes found in session ${session}.`);
+  } else {
+    const high = findings.filter((f) => f.severity === "high").length;
+    out(`Session ${session}: ${findings.length} finding${findings.length === 1 ? "" : "s"} (${high} high)`);
+    out("");
+    for (const f of findings) {
+      const sev = f.severity.toUpperCase().padEnd(6);
+      out(`${sev} ${f.rule.padEnd(22)} ${f.summary}`);
+      out(`       evidence: ${f.evidence.map((s) => `#${s}`).join(", ")}`);
+    }
+  }
+  return hasHighFinding(findings) ? 2 : 0;
+}
+
 export function run(args: string[], io: CliIO = {}): number {
   const cwd = io.cwd ?? process.cwd();
   const out = io.out ?? ((s: string) => console.log(s));
@@ -210,6 +348,10 @@ export function run(args: string[], io: CliIO = {}): number {
         return cmdVerify(positional.slice(1), cwd, out, err);
       case "hook":
         return cmdHook(positional.slice(1), cwd, io, err);
+      case "show":
+        return cmdShow(positional.slice(1), flags, cwd, out, err);
+      case "scope":
+        return cmdScope(positional.slice(1), flags, cwd, out, err);
       default:
         err(`Unknown command: ${cmd}\n`);
         out(HELP);

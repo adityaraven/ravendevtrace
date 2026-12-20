@@ -4,7 +4,7 @@
 
 A local-first, tamper-evident audit trail for AI-assisted software development. RavenDevTrace records what an AI coding agent did—prompts, tool calls, file changes, commands, tests, and decisions—in an append-only, hash-chained log that can be verified offline. Secrets are redacted before anything touches disk.
 
-> **Status: Phase 2 (early foundation).** The event store, core CLI, and the Claude Code hook adapter are implemented. The drift detector, reports, and the MCP decision ledger are planned—see [ROADMAP.md](ROADMAP.md).
+> **Status: Phase 3 (early foundation).** The event store, core CLI, Claude Code hook adapter, session viewer, and the "Unexpected Changes" drift detector are implemented. Reports and the MCP decision ledger are planned—see [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
@@ -13,6 +13,8 @@ A local-first, tamper-evident audit trail for AI-assisted software development. 
 - `ravendevtrace pause` / `ravendevtrace resume` — stop or resume hook recording for the project
 - `ravendevtrace log` — appends a typed, redacted, hash-chained event to a session log
 - `ravendevtrace verify` — recomputes every hash and confirms the log has not been altered
+- `ravendevtrace show [session]` — session timeline with chain status (defaults to the newest session)
+- `ravendevtrace scope [session]` — the "Unexpected Changes" detector: compares what the task asked for against what actually changed
 
 ### Claude Code integration
 
@@ -28,7 +30,7 @@ This merges six hook entries into `.claude/settings.json` (`SessionStart`, `User
 | `UserPromptSubmit` | `task.start` (prompt, agent, session id, permission mode, model if known) |
 | `PreToolUse` | `tool.pre` (tool name, path/command summary) |
 | `PostToolUse` | `tool.post` (with `durationMs`), plus `file.write` (Write/Edit, with +/- line stats), `file.read` (Read), `command.run` (Bash, exit code) |
-| `Stop` | `task.stop` (with the last assistant message); ignored while `stop_hook_active` is true |
+| `Stop` | `task.stop` (with the last assistant message); ignored while `stop_hook_active` is true. If the final message claims tests pass, a `claim` event is recorded before it. |
 | `SessionEnd` | `task.stop` (with the end reason) |
 
 The project root is resolved from `CLAUDE_PROJECT_DIR` first, then the payload's `cwd`, then the hook's working directory—so the log still lands in the right project if the agent changes directory or enters a worktree.
@@ -80,11 +82,34 @@ ravendevtrace log --type <type> --data <json> [--session <id>]
                                                  Append a hash-chained event to a session
 ravendevtrace verify [file]                      Verify hash chain(s); exit 1 on tampering
 ravendevtrace hook <agent>                       Read a hook payload from stdin and record it (fail-open)
+ravendevtrace show [session] [--last] [--json]   Show a session timeline (defaults to the newest session)
+ravendevtrace scope [session] [--last] [--task <text>] [--json]
+                                                 Detect unexpected changes; exit 2 on a high finding
 ```
 
 `--track` skips editing `.gitignore` if you want to commit the session logs. `verify` with no argument checks every session in the current project; `verify <file>` checks a single log from anywhere.
 
-Exit codes: `0` success, `1` verification or project error, `2` invalid arguments.
+Exit codes: `0` success, `1` verification or project error, `2` invalid arguments (or, for `scope`, a high-severity finding).
+
+### Unexpected Changes (`scope`)
+
+`ravendevtrace scope` reads the session's recorded task prompt (or `--task`) and compares it with what the agent actually did. Every finding carries the event `seq` numbers that prove it.
+
+| Rule | Severity | What it catches |
+|---|---|---|
+| `out_of_scope_path` | medium | a file was written that the task never mentioned (test files and paths matching a file or directory named in the prompt are allowed) |
+| `new_dependency` | medium | dependencies added to `package.json`, `requirements.txt`, `pom.xml`, or `pyproject.toml` (compared with the file on disk as a baseline) |
+| `sensitive_file_touched` | medium | CI config, Dockerfiles, auth/permission/secret/env files, or lockfiles changed |
+| `test_weakened` | high | `.skip`/`.only`/`xit`/`@Disabled`/`@Ignore`/`pytest.mark.skip` written |
+| `suppression_added` | medium | `@ts-ignore`, `eslint-disable`, `# type: ignore`, `# noqa`, `@SuppressWarnings`, … |
+| `new_network_call` | medium | `fetch(`, `axios`, `requests.`, `HttpClient`, … added to non-test source |
+| `no_tests_after_edit` | medium | files changed but no test command ran after the last edit |
+| `unverified_claim` | high | the model said tests pass but no passing test run followed the last edit |
+
+```bash
+ravendevtrace show --last      # timeline of the most recent session
+ravendevtrace scope --last     # findings; exits 2 if any high-severity finding exists
+```
 
 ### Event types
 
@@ -110,7 +135,7 @@ Exit codes: `0` success, `1` verification or project error, `2` invalid argument
 ## Development
 
 ```bash
-npm test          # 83 tests: canonical JSON, hash chain, redaction, CLI, pointer/installer, Claude Code hook
+npm test          # 144 tests: canonical JSON, hash chain, redaction, CLI, hooks, show, scope detector
 npm run build     # TypeScript (strict) → dist/
 npm run dev -- --help
 ```
@@ -123,15 +148,17 @@ src/
   store/canonical.ts     deterministic JSON for hashing
   store/chain.ts         hash chain, append, verify
   store/project.ts       .ravendevtrace/ layout, init, active session pointer, pause marker
+  store/sessions.ts      session listing and resolution (newest / explicit / active)
   redact/secrets.ts      write-time secret redaction
   adapters/claude-code.ts  Claude Code hook payload → events (fail-open)
   adapters/install.ts      merges hook entries into .claude/settings.json
+  detectors/scope.ts     task scope extraction and the Unexpected Changes rules
 test/                    Vitest suites mirroring src/
 ```
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: the replay viewer and the "Unexpected Changes" drift detector.
+See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: the evidence-linked HTML report and receipt card.
 
 ## License
 
