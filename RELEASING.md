@@ -26,7 +26,7 @@ npm publish --access public --dry-run       # final check
 npm publish --access public
 ```
 
-`prepublishOnly` is not configured; run `npm run build` before publishing so `dist/` is current. To publish a version bump:
+`prepublishOnly` runs `npm run build && npm test` automatically before the tarball is created, so a publish with a failing test or a TypeScript error is blocked. To publish a version bump:
 
 ```bash
 npm version patch        # or minor / major; creates a git tag
