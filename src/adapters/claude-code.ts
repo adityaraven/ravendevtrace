@@ -11,6 +11,7 @@ import {
   metaFile,
 } from "../store/project.js";
 import { appendEvent } from "../store/chain.js";
+import { looksLikeTestsPassClaim } from "../detectors/scope.js";
 import type { EventInput } from "../schema/events.js";
 
 export const AGENT = "claude-code";
@@ -165,11 +166,22 @@ export function mapHookPayload(payload: Record<string, unknown>, session: string
             ...base,
             path: p,
             bytes: typeof input.content === "string" ? Buffer.byteLength(input.content, "utf8") : undefined,
+            content: typeof input.content === "string" ? truncate(input.content) : undefined,
             ...patchStats(resp),
           },
         });
       } else if ((tool === "Edit" || tool === "MultiEdit" || tool === "NotebookEdit") && p) {
-        events.push({ session, type: "file.write", data: { ...base, path: p, edit: true, ...patchStats(resp) } });
+        events.push({
+          session,
+          type: "file.write",
+          data: {
+            ...base,
+            path: p,
+            edit: true,
+            content: typeof input.new_string === "string" ? truncate(input.new_string) : undefined,
+            ...patchStats(resp),
+          },
+        });
       } else if (tool === "Read" && p) {
         events.push({ session, type: "file.read", data: { ...base, path: p, offset: input.offset, limit: input.limit } });
       } else if (tool === "Bash" && typeof input.command === "string") {
@@ -180,7 +192,8 @@ export function mapHookPayload(payload: Record<string, unknown>, session: string
           data: {
             ...base,
             cmd: truncate(input.command),
-            exitCode: exitCodeOf(resp),
+            // No exit-code line in the merged output means the command succeeded.
+            exitCode: r.interrupted === true ? undefined : exitCodeOf(resp) ?? 0,
             interrupted: r.interrupted === true ? true : undefined,
           },
         });
@@ -278,6 +291,15 @@ export function handleClaudeCodeHook(payload: Record<string, unknown>, defaultCw
       };
       if (evName === "Stop" && typeof payload.last_assistant_message === "string") {
         data.lastMessage = truncate(payload.last_assistant_message);
+        // A statement the model made about its own work — record it as an
+        // explicit claim so the scope detector can check it against evidence.
+        if (looksLikeTestsPassClaim(payload.last_assistant_message)) {
+          appendEvent(sessionFile(cwd, current), {
+            session: current,
+            type: "claim",
+            data: { agent: AGENT, kind: "tests_pass", text: truncate(payload.last_assistant_message) },
+          });
+        }
       }
       appendEvent(sessionFile(cwd, current), { session: current, type: "task.stop", data });
       clearCurrentSession(cwd);
