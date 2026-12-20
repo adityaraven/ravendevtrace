@@ -21,6 +21,47 @@ export function isInitialized(cwd: string): boolean {
   return fs.existsSync(path.join(ravendevtraceDir(cwd), "config.json"));
 }
 
+/** Active-session pointer: `.ravendevtrace/current` holds the current session id. */
+export function currentFile(cwd: string): string {
+  return path.join(ravendevtraceDir(cwd), "current");
+}
+
+export function readCurrentSession(cwd: string): string | null {
+  const f = currentFile(cwd);
+  if (!fs.existsSync(f)) return null;
+  const s = fs.readFileSync(f, "utf8").trim();
+  return s.length ? s : null;
+}
+
+export function writeCurrentSession(cwd: string, session: string): void {
+  fs.mkdirSync(ravendevtraceDir(cwd), { recursive: true });
+  fs.writeFileSync(currentFile(cwd), session + "\n", "utf8");
+}
+
+export function clearCurrentSession(cwd: string): void {
+  fs.rmSync(currentFile(cwd), { force: true });
+}
+
+/** Pause marker: `.ravendevtrace/paused`. While present, hooks record nothing. */
+export function pauseFile(cwd: string): string {
+  return path.join(ravendevtraceDir(cwd), "paused");
+}
+
+export function isPaused(cwd: string): boolean {
+  return fs.existsSync(pauseFile(cwd));
+}
+
+/** Returns false when the project is not initialized. */
+export function setPaused(cwd: string, paused: boolean): boolean {
+  if (!isInitialized(cwd)) return false;
+  if (paused) {
+    fs.writeFileSync(pauseFile(cwd), new Date().toISOString() + "\n", "utf8");
+  } else {
+    fs.rmSync(pauseFile(cwd), { force: true });
+  }
+  return true;
+}
+
 export function initProject(cwd: string, opts: { track?: boolean } = {}): { created: boolean } {
   const dir = ravendevtraceDir(cwd);
   const configPath = path.join(dir, "config.json");
