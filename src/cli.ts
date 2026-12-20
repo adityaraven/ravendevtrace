@@ -11,6 +11,8 @@ import { buildReport } from "./report/model.js";
 import { renderHtml } from "./report/html.js";
 import { renderMarkdown } from "./report/markdown.js";
 import { renderReceiptSvg } from "./report/receipt.js";
+import { recordDecision, searchDecisions, DECISION_STATUSES, type DecisionStatus } from "./store/ledger.js";
+import { runMcpStream, runMcpSync } from "./mcp/server.js";
 import type { ChainedEvent } from "./schema/events.js";
 
 export interface CliIO {
@@ -47,6 +49,11 @@ Usage:
                                               Evidence-linked report (offline HTML by default)
   ravendevtrace receipt [session] [--last] [--svg file]
                                               Compact SVG summary card (stdout if --svg omitted)
+  ravendevtrace decision add (--rejected|--selected) <text> --reason <why> [--path <p>]
+                                              Record a decision in the project ledger
+  ravendevtrace decision list [--query <text>] [--status selected|rejected] [--path <p>] [--json]
+                                              Search recorded decisions
+  ravendevtrace mcp                           Run the MCP decision-ledger server over stdio
 
 Event types:
   ${EVENT_TYPES.join(", ")}
@@ -392,6 +399,88 @@ function cmdReceipt(args: string[], flags: Record<string, string | boolean>, cwd
   return 0;
 }
 
+function cmdDecision(args: string[], flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void, err: (s: string) => void): number {
+  const sub = args[0];
+  if (sub === "add") {
+    if (!isInitialized(cwd)) {
+      err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+      return 1;
+    }
+    const rejected = typeof flags.rejected === "string" ? flags.rejected : undefined;
+    const selected = typeof flags.selected === "string" ? flags.selected : undefined;
+    if ((rejected === undefined) === (selected === undefined)) {
+      err("Specify exactly one of --rejected <text> or --selected <text>.");
+      return 2;
+    }
+    const status: DecisionStatus = rejected !== undefined ? "rejected" : "selected";
+    const text = (rejected ?? selected ?? "").trim();
+    if (!text) {
+      err("Decision text must not be empty.");
+      return 2;
+    }
+    const reason = typeof flags.reason === "string" ? flags.reason : "";
+    const p = typeof flags.path === "string" ? flags.path : undefined;
+    const res = recordDecision(cwd, { text, status, reason, path: p });
+    if (!res.ok) {
+      err(res.error);
+      return 1;
+    }
+    out(res.duplicate ? `Already recorded (#${res.seq}): ${status} — ${text}` : `Recorded #${res.seq} (${status}): ${text}`);
+    return 0;
+  }
+
+  if (sub === "list") {
+    if (!isInitialized(cwd)) {
+      err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+      return 1;
+    }
+    let status: DecisionStatus | undefined;
+    if (flags.status !== undefined) {
+      if (flags.status !== "selected" && flags.status !== "rejected") {
+        err(`--status must be one of: ${DECISION_STATUSES.join(", ")}`);
+        return 2;
+      }
+      status = flags.status;
+    }
+    const query = typeof flags.query === "string" ? flags.query : undefined;
+    const pathFilter = typeof flags.path === "string" ? flags.path : undefined;
+    const limit = typeof flags.limit === "string" ? Number(flags.limit) : undefined;
+    const results = searchDecisions(cwd, { query, status, path: pathFilter, limit: limit && Number.isFinite(limit) ? limit : undefined });
+
+    if (flags.json === true) {
+      out(JSON.stringify(results, null, 2));
+      return 0;
+    }
+    if (results.length === 0) {
+      out("No decisions recorded.");
+      return 0;
+    }
+    for (const d of results) {
+      const reason = d.reason ? ` — ${d.reason}` : "";
+      const pathNote = d.path ? ` [${d.path}]` : "";
+      out(`${d.status.padEnd(8)} ${d.text}${reason}${pathNote}  (${d.session}#${d.seq})`);
+    }
+    return 0;
+  }
+
+  err(`Unknown decision subcommand: ${String(sub)}. Use: decision add | decision list`);
+  return 2;
+}
+
+function cmdMcp(cwd: string, io: CliIO, out: (s: string) => void, err: (s: string) => void): number {
+  if (!isInitialized(cwd)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return 1;
+  }
+  if (io.stdin !== undefined) {
+    for (const line of runMcpSync({ cwd }, io.stdin)) out(line);
+    return 0;
+  }
+  // Real stdio mode: newline-delimited JSON-RPC on process.stdin/stdout.
+  void runMcpStream({ cwd, stdin: process.stdin, stdout: process.stdout });
+  return 0;
+}
+
 export function run(args: string[], io: CliIO = {}): number {
   const cwd = io.cwd ?? process.cwd();
   const out = io.out ?? ((s: string) => console.log(s));
@@ -427,6 +516,10 @@ export function run(args: string[], io: CliIO = {}): number {
         return cmdReport(positional.slice(1), flags, cwd, out, err);
       case "receipt":
         return cmdReceipt(positional.slice(1), flags, cwd, out, err);
+      case "decision":
+        return cmdDecision(positional.slice(1), flags, cwd, out, err);
+      case "mcp":
+        return cmdMcp(cwd, io, out, err);
       default:
         err(`Unknown command: ${cmd}\n`);
         out(HELP);
