@@ -4,7 +4,7 @@
 
 A local-first, tamper-evident audit trail for AI-assisted software development. RavenDevTrace records what an AI coding agent did—prompts, tool calls, file changes, commands, tests, and decisions—in an append-only, hash-chained log that can be verified offline. Secrets are redacted before anything touches disk.
 
-> **Status: Phase 3 (early foundation).** The event store, core CLI, Claude Code hook adapter, session viewer, and the "Unexpected Changes" drift detector are implemented. Reports and the MCP decision ledger are planned—see [ROADMAP.md](ROADMAP.md).
+> **Status: Phase 4 (early foundation).** The event store, core CLI, Claude Code hook adapter, session viewer, "Unexpected Changes" drift detector, evidence-linked report, and SVG receipt card are implemented. The MCP decision ledger is planned—see [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
@@ -15,6 +15,8 @@ A local-first, tamper-evident audit trail for AI-assisted software development. 
 - `ravendevtrace verify` — recomputes every hash and confirms the log has not been altered
 - `ravendevtrace show [session]` — session timeline with chain status (defaults to the newest session)
 - `ravendevtrace scope [session]` — the "Unexpected Changes" detector: compares what the task asked for against what actually changed
+- `ravendevtrace report [session]` — self-contained offline HTML report (or `--format md` for PR comments) with Verified/Claimed badges linked to evidence
+- `ravendevtrace receipt [session]` — compact standalone SVG summary card
 
 ### Claude Code integration
 
@@ -85,6 +87,10 @@ ravendevtrace hook <agent>                       Read a hook payload from stdin 
 ravendevtrace show [session] [--last] [--json]   Show a session timeline (defaults to the newest session)
 ravendevtrace scope [session] [--last] [--task <text>] [--json]
                                                  Detect unexpected changes; exit 2 on a high finding
+ravendevtrace report [session] [--last] [--out file] [--format html|md]
+                                                 Evidence-linked report (offline HTML by default)
+ravendevtrace receipt [session] [--last] [--svg file]
+                                                 Compact SVG summary card (stdout if --svg omitted)
 ```
 
 `--track` skips editing `.gitignore` if you want to commit the session logs. `verify` with no argument checks every session in the current project; `verify <file>` checks a single log from anywhere.
@@ -109,7 +115,20 @@ Exit codes: `0` success, `1` verification or project error, `2` invalid argument
 ```bash
 ravendevtrace show --last      # timeline of the most recent session
 ravendevtrace scope --last     # findings; exits 2 if any high-severity finding exists
+ravendevtrace report --last    # writes ravendevtrace-report-<session>.html
+ravendevtrace receipt --last --svg receipt.svg
 ```
+
+### Evidence-linked report (`report`) and receipt (`receipt`)
+
+`ravendevtrace report` writes a single self-contained HTML file—inline CSS, no scripts, no external resources—that opens offline in any browser. It contains the task, the scope findings, the claims, what changed (files with +/- line counts), decisions, human approvals, and the full event timeline.
+
+- **Verified vs Claimed.** Every statement the model made is badged: **Verified** when a passing test run after the last edit backs it (the badge links to the evidence events), **Claimed** when it is narration with no supporting event.
+- **Evidence links.** Findings and claims link to `#ev-<seq>` anchors in the timeline so a reviewer can jump to the event that proves them.
+- **Footer.** Session file SHA-256 and a plain statement: *This does not independently guarantee correctness.*
+- `--format md` prints Markdown (or writes it with `--out`) for pasting into a PR comment.
+
+`ravendevtrace receipt` renders a compact SVG card (agent, model, task, files, test status, findings, Verified/Claimed/Rejected pills) for PR comments and sharing.
 
 ### Event types
 
@@ -135,7 +154,7 @@ ravendevtrace scope --last     # findings; exits 2 if any high-severity finding 
 ## Development
 
 ```bash
-npm test          # 144 tests: canonical JSON, hash chain, redaction, CLI, hooks, show, scope detector
+npm test          # 173 tests: canonical JSON, hash chain, redaction, CLI, hooks, show, scope detector, report, receipt
 npm run build     # TypeScript (strict) → dist/
 npm run dev -- --help
 ```
@@ -153,12 +172,16 @@ src/
   adapters/claude-code.ts  Claude Code hook payload → events (fail-open)
   adapters/install.ts      merges hook entries into .claude/settings.json
   detectors/scope.ts     task scope extraction and the Unexpected Changes rules
+  report/model.ts        report model: files, tests, claims/badges, decisions, approvals, findings
+  report/html.ts         self-contained offline HTML renderer
+  report/markdown.ts     Markdown renderer for PR comments
+  report/receipt.ts      standalone SVG receipt card
 test/                    Vitest suites mirroring src/
 ```
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: the evidence-linked HTML report and receipt card.
+See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: the MCP decision ledger.
 
 ## License
 

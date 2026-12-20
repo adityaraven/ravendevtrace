@@ -7,6 +7,10 @@ import { installClaudeCodeHooks } from "./adapters/install.js";
 import { handleClaudeCodeHook } from "./adapters/claude-code.js";
 import { listSessions, resolveSession, sessionExists, loadSessionEvents } from "./store/sessions.js";
 import { analyzeScope, hasHighFinding } from "./detectors/scope.js";
+import { buildReport } from "./report/model.js";
+import { renderHtml } from "./report/html.js";
+import { renderMarkdown } from "./report/markdown.js";
+import { renderReceiptSvg } from "./report/receipt.js";
 import type { ChainedEvent } from "./schema/events.js";
 
 export interface CliIO {
@@ -39,6 +43,10 @@ Usage:
                                               Show a session timeline (defaults to the newest session)
   ravendevtrace scope [session] [--last] [--task <text>] [--json]
                                               Detect unexpected changes; exit 2 on a high finding
+  ravendevtrace report [session] [--last] [--out file] [--format html|md]
+                                              Evidence-linked report (offline HTML by default)
+  ravendevtrace receipt [session] [--last] [--svg file]
+                                              Compact SVG summary card (stdout if --svg omitted)
 
 Event types:
   ${EVENT_TYPES.join(", ")}
@@ -321,6 +329,69 @@ function cmdScope(args: string[], flags: Record<string, string | boolean>, cwd: 
   return hasHighFinding(findings) ? 2 : 0;
 }
 
+/** Resolve the session argument for report/receipt; prints errors and returns null on failure. */
+function pickSession(args: string[], cwd: string, err: (s: string) => void): string | null {
+  if (!isInitialized(cwd)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return null;
+  }
+  const session = resolveSession(cwd, args[0]);
+  if (!session) {
+    err("No sessions recorded yet.");
+    return null;
+  }
+  if (!sessionExists(cwd, session)) {
+    err(`No such session: ${session}`);
+    return null;
+  }
+  return session;
+}
+
+function cmdReport(args: string[], flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void, err: (s: string) => void): number {
+  const session = pickSession(args, cwd, err);
+  if (!session) return 1;
+
+  const format = typeof flags.format === "string" ? flags.format.toLowerCase() : "html";
+  if (format !== "html" && format !== "md") {
+    err(`Unknown format: ${format}. Valid: html, md`);
+    return 2;
+  }
+
+  const model = buildReport(cwd, session);
+  const content = format === "md" ? renderMarkdown(model) : renderHtml(model);
+
+  if (typeof flags.out === "string" && flags.out.length > 0) {
+    const outPath = path.resolve(cwd, flags.out);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, content, "utf8");
+    out(`Wrote ${format} report to ${outPath}`);
+  } else if (format === "md") {
+    out(content);
+  } else {
+    const defaultPath = path.join(cwd, `ravendevtrace-report-${session.replace(/[^A-Za-z0-9._-]/g, "_")}.html`);
+    fs.writeFileSync(defaultPath, content, "utf8");
+    out(`Wrote html report to ${defaultPath}`);
+  }
+  return 0;
+}
+
+function cmdReceipt(args: string[], flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void, err: (s: string) => void): number {
+  const session = pickSession(args, cwd, err);
+  if (!session) return 1;
+
+  const svg = renderReceiptSvg(buildReport(cwd, session));
+  if (typeof flags.svg === "string" && flags.svg.length > 0) {
+    const outPath = path.resolve(cwd, flags.svg);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, svg, "utf8");
+    out(`Wrote receipt to ${outPath}`);
+  } else {
+    // print raw SVG as a single chunk (out() may add nothing; join with newlines isn't needed)
+    out(svg.replace(/\n$/, ""));
+  }
+  return 0;
+}
+
 export function run(args: string[], io: CliIO = {}): number {
   const cwd = io.cwd ?? process.cwd();
   const out = io.out ?? ((s: string) => console.log(s));
@@ -352,6 +423,10 @@ export function run(args: string[], io: CliIO = {}): number {
         return cmdShow(positional.slice(1), flags, cwd, out, err);
       case "scope":
         return cmdScope(positional.slice(1), flags, cwd, out, err);
+      case "report":
+        return cmdReport(positional.slice(1), flags, cwd, out, err);
+      case "receipt":
+        return cmdReceipt(positional.slice(1), flags, cwd, out, err);
       default:
         err(`Unknown command: ${cmd}\n`);
         out(HELP);
