@@ -243,3 +243,125 @@ describe("CLI: ravendevtrace hook claude-code", () => {
     expect(code).toBe(2);
   });
 });
+
+describe("verified Claude Code payload fields", () => {
+  it("SessionStart stores the model; the next prompt records it on task.start", () => {
+    const r = hook({ hook_event_name: "SessionStart", session_id: "m1", source: "startup", model: "claude-opus-5", cwd: dir });
+    expect(r.handled).toBe(true);
+    expect(r.recorded).toBe(0);
+    expect(sessionEvents("m1")).toHaveLength(0);
+
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m1", prompt: "hi", cwd: dir });
+    const ev = sessionEvents("m1")[0];
+    expect(ev.data.model).toBe("claude-opus-5");
+  });
+
+  it("UserPromptSubmit records permission mode and cwd", () => {
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m2", prompt: "hi", permission_mode: "acceptEdits", cwd: dir });
+    const d = sessionEvents("m2")[0].data;
+    expect(d.permissionMode).toBe("acceptEdits");
+    expect(d.cwd).toBe(dir);
+  });
+
+  it("Stop records last_assistant_message and preserves it in the chain", () => {
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m3", prompt: "x", cwd: dir });
+    hook({ hook_event_name: "Stop", session_id: "m3", last_assistant_message: "All done. Tests pass.", cwd: dir });
+    const last = sessionEvents("m3").at(-1)!;
+    expect(last.type).toBe("task.stop");
+    expect(last.data.lastMessage).toBe("All done. Tests pass.");
+  });
+
+  it("Stop with stop_hook_active records nothing and keeps the task active", () => {
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m4", prompt: "x", cwd: dir });
+    const r = hook({ hook_event_name: "Stop", session_id: "m4", stop_hook_active: true, cwd: dir });
+    expect(r.recorded).toBe(0);
+    expect(readCurrentSession(dir)).toBe("m4");
+    expect(sessionEvents("m4").map((e) => e.type)).toEqual(["task.start"]);
+
+    const r2 = hook({ hook_event_name: "Stop", session_id: "m4", stop_hook_active: false, cwd: dir });
+    expect(r2.recorded).toBe(1);
+    expect(readCurrentSession(dir)).toBeNull();
+  });
+
+  it("SessionEnd records its reason", () => {
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m5", prompt: "x", cwd: dir });
+    hook({ hook_event_name: "SessionEnd", session_id: "m5", reason: "logout", cwd: dir });
+    expect(sessionEvents("m5").at(-1)!.data.reason).toBe("logout");
+  });
+
+  it("PostToolUse duration_ms lands on tool.post", () => {
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m6", prompt: "x", cwd: dir });
+    hook({ hook_event_name: "PostToolUse", session_id: "m6", tool_name: "Read", tool_input: { file_path: "a.ts" }, tool_response: { type: "text", file: { filePath: "a.ts" } }, duration_ms: 12, cwd: dir });
+    const post = sessionEvents("m6").find((e) => e.type === "tool.post")!;
+    expect(post.data.durationMs).toBe(12);
+  });
+
+  it("Bash response {stdout, stderr, interrupted} yields exit code parsed from 'Exit code N'", () => {
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m7", prompt: "x", cwd: dir });
+    hook({
+      hook_event_name: "PostToolUse",
+      session_id: "m7",
+      tool_name: "Bash",
+      tool_input: { command: "npm test" },
+      tool_response: { stdout: "Exit code 2\nFAIL test/a.test.ts", stderr: "", interrupted: false, isImage: false },
+      cwd: dir,
+    });
+    const cmd = sessionEvents("m7").find((e) => e.type === "command.run")!;
+    expect(cmd.data.exitCode).toBe(2);
+    expect(cmd.data.interrupted).toBeUndefined();
+  });
+
+  it("Bash interrupted response is flagged", () => {
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m8", prompt: "x", cwd: dir });
+    hook({
+      hook_event_name: "PostToolUse",
+      session_id: "m8",
+      tool_name: "Bash",
+      tool_input: { command: "sleep 99" },
+      tool_response: { stdout: "", stderr: "", interrupted: true, isImage: false },
+      cwd: dir,
+    });
+    const cmd = sessionEvents("m8").find((e) => e.type === "command.run")!;
+    expect(cmd.data.interrupted).toBe(true);
+    expect(cmd.data.exitCode).toBeUndefined();
+  });
+
+  it("Edit structuredPatch yields additions/deletions on file.write", () => {
+    hook({ hook_event_name: "UserPromptSubmit", session_id: "m9", prompt: "x", cwd: dir });
+    hook({
+      hook_event_name: "PostToolUse",
+      session_id: "m9",
+      tool_name: "Edit",
+      tool_input: { file_path: "src/a.ts", old_string: "a", new_string: "b" },
+      tool_response: { filePath: "src/a.ts", structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ["-const x = 1;", "+const x = 2;", "+const y = 3;"] }] },
+      cwd: dir,
+    });
+    const fw = sessionEvents("m9").find((e) => e.type === "file.write")!;
+    expect(fw.data.additions).toBe(2);
+    expect(fw.data.deletions).toBe(1);
+  });
+
+  it("a string tool_response that is not an error keeps ok=true", () => {
+    const evs = mapHookPayload(
+      { hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "echo hi" }, tool_response: "done" },
+      "abc"
+    );
+    expect(evs[0].data.ok).toBe(true);
+  });
+
+  it("CLAUDE_PROJECT_DIR wins over payload.cwd when it is an initialized project", () => {
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "ravendevtrace-elsewhere-"));
+    const prev = process.env.CLAUDE_PROJECT_DIR;
+    try {
+      process.env.CLAUDE_PROJECT_DIR = dir;
+      const r = handleClaudeCodeHook({ hook_event_name: "UserPromptSubmit", session_id: "m10", prompt: "hi", cwd: other }, other);
+      expect(r.recorded).toBe(1);
+      expect(sessionEvents("m10")).toHaveLength(1);
+      expect(fs.existsSync(path.join(other, ".ravendevtrace"))).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+      else process.env.CLAUDE_PROJECT_DIR = prev;
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+  });
+});

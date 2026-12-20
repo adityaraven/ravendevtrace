@@ -8,6 +8,7 @@ import {
   writeCurrentSession,
   clearCurrentSession,
   sessionFile,
+  metaFile,
 } from "../store/project.js";
 import { appendEvent } from "../store/chain.js";
 import type { EventInput } from "../schema/events.js";
@@ -27,9 +28,15 @@ function safeSessionId(raw: unknown): string {
   return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/**
+ * Per the Claude Code hooks reference, `tool_response` is a structured object
+ * on success; for a failed call it is the error text as a string.
+ */
 function isErrorResponse(resp: unknown): boolean {
   if (resp == null) return false;
-  if (typeof resp === "string") return /^error\b/i.test(resp.trim());
+  if (typeof resp === "string") {
+    return /^\s*(error|failed|enoent|eacces|permission denied)\b/i.test(resp);
+  }
   if (typeof resp === "object") {
     const r = resp as Record<string, unknown>;
     if (r.is_error === true || r.isError === true) return true;
@@ -38,14 +45,44 @@ function isErrorResponse(resp: unknown): boolean {
   return false;
 }
 
+/**
+ * Bash tool responses carry `{stdout, stderr, interrupted, ...}` with no exit
+ * code field in current versions; the exit code is surfaced at the top of the
+ * merged output ("Exit code N"). Prefer an explicit numeric field if present.
+ */
 function exitCodeOf(resp: unknown): number | undefined {
   if (resp && typeof resp === "object") {
     const r = resp as Record<string, unknown>;
     for (const k of ["exitCode", "exit_code", "returnCode", "returncode", "code"]) {
       if (typeof r[k] === "number") return r[k] as number;
     }
+    const out = typeof r.stdout === "string" ? r.stdout : typeof r.output === "string" ? r.output : "";
+    const m = out.match(/(?:^|\n)\s*Exit code[:\s]+(\d+)/i);
+    if (m) return Number(m[1]);
   }
   return undefined;
+}
+
+/** Additions/deletions from the structuredPatch returned by Write/Edit. */
+function patchStats(resp: unknown): { additions?: number; deletions?: number } {
+  if (resp && typeof resp === "object") {
+    const patch = (resp as Record<string, unknown>).structuredPatch;
+    if (Array.isArray(patch)) {
+      let additions = 0;
+      let deletions = 0;
+      for (const h of patch) {
+        const lines = h && typeof h === "object" ? (h as Record<string, unknown>).lines : undefined;
+        if (!Array.isArray(lines)) continue;
+        for (const l of lines) {
+          if (typeof l !== "string") continue;
+          if (l.startsWith("+")) additions++;
+          else if (l.startsWith("-")) deletions++;
+        }
+      }
+      return { additions, deletions };
+    }
+  }
+  return {};
 }
 
 function filePathOf(input: Record<string, unknown>): string | undefined {
@@ -69,8 +106,8 @@ function summarizeToolInput(input: Record<string, unknown>): Record<string, unkn
 
 /**
  * Map a Claude Code hook payload to DevTrace events.
- * Pure: does not touch disk. `Stop`/`SessionEnd` are intentionally NOT mapped
- * here—the caller resolves them against the active-session pointer instead.
+ * Pure: does not touch disk. `SessionStart`, `Stop`, and `SessionEnd` are
+ * handled by the caller (they touch the pointer/meta files, not the chain).
  */
 export function mapHookPayload(payload: Record<string, unknown>, session: string): EventInput[] {
   const ev = typeof payload.hook_event_name === "string" ? payload.hook_event_name : "";
@@ -78,17 +115,14 @@ export function mapHookPayload(payload: Record<string, unknown>, session: string
 
   switch (ev) {
     case "UserPromptSubmit": {
-      return [
-        {
-          session,
-          type: "task.start",
-          data: {
-            ...base,
-            prompt: truncate(typeof payload.prompt === "string" ? payload.prompt : ""),
-            claudeSessionId: typeof payload.session_id === "string" ? payload.session_id : undefined,
-          },
-        },
-      ];
+      const data: Record<string, unknown> = {
+        ...base,
+        prompt: truncate(typeof payload.prompt === "string" ? payload.prompt : ""),
+        claudeSessionId: typeof payload.session_id === "string" ? payload.session_id : undefined,
+        permissionMode: typeof payload.permission_mode === "string" ? payload.permission_mode : undefined,
+        cwd: typeof payload.cwd === "string" ? payload.cwd : undefined,
+      };
+      return [{ session, type: "task.start", data }];
     }
 
     case "PreToolUse": {
@@ -115,10 +149,11 @@ export function mapHookPayload(payload: Record<string, unknown>, session: string
       const ok = !isErrorResponse(resp);
       const summary = summarizeToolInput(input);
       const toolUseId = typeof payload.tool_use_id === "string" ? payload.tool_use_id : undefined;
+      const durationMs = typeof payload.duration_ms === "number" ? payload.duration_ms : undefined;
       const p = filePathOf(input);
 
       const events: EventInput[] = [
-        { session, type: "tool.post", data: { ...base, tool, ...summary, ok, toolUseId } },
+        { session, type: "tool.post", data: { ...base, tool, ...summary, ok, toolUseId, durationMs } },
       ];
       if (!ok) return events;
 
@@ -130,17 +165,24 @@ export function mapHookPayload(payload: Record<string, unknown>, session: string
             ...base,
             path: p,
             bytes: typeof input.content === "string" ? Buffer.byteLength(input.content, "utf8") : undefined,
+            ...patchStats(resp),
           },
         });
       } else if ((tool === "Edit" || tool === "MultiEdit" || tool === "NotebookEdit") && p) {
-        events.push({ session, type: "file.write", data: { ...base, path: p, edit: true } });
+        events.push({ session, type: "file.write", data: { ...base, path: p, edit: true, ...patchStats(resp) } });
       } else if (tool === "Read" && p) {
         events.push({ session, type: "file.read", data: { ...base, path: p, offset: input.offset, limit: input.limit } });
       } else if (tool === "Bash" && typeof input.command === "string") {
+        const r = resp && typeof resp === "object" ? (resp as Record<string, unknown>) : {};
         events.push({
           session,
           type: "command.run",
-          data: { ...base, cmd: truncate(input.command), exitCode: exitCodeOf(resp) },
+          data: {
+            ...base,
+            cmd: truncate(input.command),
+            exitCode: exitCodeOf(resp),
+            interrupted: r.interrupted === true ? true : undefined,
+          },
         });
       }
       return events;
@@ -170,39 +212,89 @@ function logError(cwd: string, message: string): void {
 }
 
 /**
+ * Resolve the project root that owns `.ravendevtrace/`. Claude Code sets
+ * CLAUDE_PROJECT_DIR to the session-start directory; payload.cwd follows the
+ * agent and can change after `/cd` or entering a worktree.
+ */
+function resolveRoot(payload: Record<string, unknown>, defaultCwd: string): string {
+  const envDir = process.env.CLAUDE_PROJECT_DIR;
+  if (envDir && isInitialized(envDir)) return envDir;
+  const payloadCwd = typeof payload.cwd === "string" && payload.cwd.length ? payload.cwd : undefined;
+  if (payloadCwd && isInitialized(payloadCwd)) return payloadCwd;
+  if (isInitialized(defaultCwd)) return defaultCwd;
+  return payloadCwd ?? defaultCwd;
+}
+
+function readMeta(cwd: string, session: string): Record<string, unknown> {
+  const f = metaFile(cwd, session);
+  try {
+    if (fs.existsSync(f)) {
+      const m = JSON.parse(fs.readFileSync(f, "utf8"));
+      if (m && typeof m === "object" && !Array.isArray(m)) return m as Record<string, unknown>;
+    }
+  } catch {
+    /* ignore corrupt meta */
+  }
+  return {};
+}
+
+/**
  * Process one Claude Code hook payload from stdin. Never throws: a broken
  * DevTrace must never block the developer's agent.
  */
 export function handleClaudeCodeHook(payload: Record<string, unknown>, defaultCwd: string): HookResult {
-  const cwd = typeof payload.cwd === "string" && payload.cwd.length ? payload.cwd : defaultCwd;
+  const cwd = resolveRoot(payload, defaultCwd);
 
   try {
     if (!isInitialized(cwd)) return { handled: false, recorded: 0 };
     if (isPaused(cwd)) return { handled: false, recorded: 0 };
 
     const evName = typeof payload.hook_event_name === "string" ? payload.hook_event_name : "";
+    const session = safeSessionId(payload.session_id);
+
+    if (evName === "SessionStart") {
+      const meta = {
+        model: typeof payload.model === "string" ? payload.model : undefined,
+        source: typeof payload.source === "string" ? payload.source : undefined,
+        startedAt: new Date().toISOString(),
+      };
+      const f = metaFile(cwd, session);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, JSON.stringify(meta) + "\n", "utf8");
+      return { handled: true, recorded: 0, session };
+    }
 
     if (evName === "Stop" || evName === "SessionEnd") {
+      // stop_hook_active means another stop hook forced the turn to continue;
+      // the task is not over, so keep the pointer and record nothing.
+      if (evName === "Stop" && payload.stop_hook_active === true) {
+        return { handled: true, recorded: 0 };
+      }
       const current = readCurrentSession(cwd);
       if (!current) return { handled: true, recorded: 0 };
-      appendEvent(sessionFile(cwd, current), {
-        session: current,
-        type: "task.stop",
-        data: { agent: AGENT, reason: evName === "Stop" ? "stop" : "session_end" },
-      });
-      // Stop clears the pointer so the next prompt starts a fresh task; SessionEnd
-      // clears it too since the agent process is gone.
+      const data: Record<string, unknown> = {
+        agent: AGENT,
+        reason: evName === "SessionEnd" && typeof payload.reason === "string" ? payload.reason : evName === "Stop" ? "stop" : "session_end",
+      };
+      if (evName === "Stop" && typeof payload.last_assistant_message === "string") {
+        data.lastMessage = truncate(payload.last_assistant_message);
+      }
+      appendEvent(sessionFile(cwd, current), { session: current, type: "task.stop", data });
       clearCurrentSession(cwd);
       return { handled: true, recorded: 1, session: current };
     }
 
-    const session = safeSessionId(payload.session_id);
     const events = mapHookPayload(payload, session);
     if (events.length === 0) return { handled: true, recorded: 0 };
 
     // Tool events only belong to an active task in this project.
     if (evName !== "UserPromptSubmit" && !readCurrentSession(cwd)) {
       return { handled: true, recorded: 0 };
+    }
+
+    if (evName === "UserPromptSubmit") {
+      const meta = readMeta(cwd, session);
+      if (typeof meta.model === "string") events[0].data.model = meta.model;
     }
 
     const file = sessionFile(cwd, session);

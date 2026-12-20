@@ -86,7 +86,7 @@ describe("installClaudeCodeHooks", () => {
     const f = path.join(dir, ".claude", "settings.json");
     expect(fs.existsSync(f)).toBe(true);
     const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
-    for (const ev of ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"]) {
+    for (const ev of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"]) {
       expect(Array.isArray(cfg.hooks[ev])).toBe(true);
       expect(cfg.hooks[ev][0].hooks[0].command).toBe(HOOK_COMMAND);
     }
@@ -122,7 +122,7 @@ describe("installClaudeCodeHooks", () => {
     installClaudeCodeHooks(dir);
     installClaudeCodeHooks(dir);
     const cfg = JSON.parse(fs.readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"));
-    for (const ev of ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"]) {
+    for (const ev of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"]) {
       expect(cfg.hooks[ev]).toHaveLength(1);
     }
   });

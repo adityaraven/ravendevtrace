@@ -5,7 +5,7 @@ import path from "node:path";
 export const HOOK_COMMAND = "ravendevtrace hook claude-code";
 
 const TOOL_EVENTS = ["PreToolUse", "PostToolUse"] as const;
-const OTHER_EVENTS = ["UserPromptSubmit", "Stop", "SessionEnd"] as const;
+const OTHER_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"] as const;
 
 export interface InstallResult {
   ok: boolean;

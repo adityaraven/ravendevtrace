@@ -17,6 +17,12 @@ export function sessionFile(cwd: string, session: string): string {
   return path.join(sessionsDir(cwd), `${safe}.jsonl`);
 }
 
+/** Per-session metadata (e.g. the model reported by SessionStart). */
+export function metaFile(cwd: string, session: string): string {
+  const safe = session.replace(/[^A-Za-z0-9._-]/g, "_");
+  return path.join(ravendevtraceDir(cwd), "meta", `${safe}.json`);
+}
+
 export function isInitialized(cwd: string): boolean {
   return fs.existsSync(path.join(ravendevtraceDir(cwd), "config.json"));
 }
