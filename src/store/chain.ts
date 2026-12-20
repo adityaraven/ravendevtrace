@@ -61,6 +61,36 @@ export function appendEvent(file: string, input: EventInput): ChainedEvent {
   return event;
 }
 
+function checkEvent(ev: unknown, expectedSeq: number, expectedPrev: string): { reason: string; detail?: string } | null {
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return { reason: "malformed_event" };
+  const e = ev as Partial<ChainedEvent>;
+  if (typeof e.hash !== "string" || typeof e.prev !== "string") return { reason: "malformed_event" };
+  if (e.seq !== expectedSeq) {
+    return { reason: "seq_mismatch", detail: `expected ${expectedSeq}, got ${String(e.seq)}` };
+  }
+  if (e.prev !== expectedPrev) return { reason: "prev_mismatch" };
+  const full = ev as ChainedEvent;
+  const recomputed = hashEvent(full.prev, { seq: full.seq, ts: full.ts, session: full.session, type: full.type, data: full.data });
+  if (recomputed !== full.hash) return { reason: "hash_mismatch" };
+  return null;
+}
+
+/** Verify an in-memory list of events (same rules as verifyChain, no file needed). */
+export function verifyEvents(events: unknown[]): VerifyResult {
+  let expectedSeq = 1;
+  let expectedPrev = GENESIS;
+  let count = 0;
+  for (let i = 0; i < events.length; i++) {
+    const problem = checkEvent(events[i], expectedSeq, expectedPrev);
+    if (problem) return { ok: false, line: i + 1, ...problem };
+    const ev = events[i] as ChainedEvent;
+    expectedPrev = ev.hash;
+    expectedSeq += 1;
+    count += 1;
+  }
+  return { ok: true, count };
+}
+
 /** Recompute every hash and verify prev/seq linkage. */
 export function verifyChain(file: string): VerifyResult {
   if (!fs.existsSync(file)) return { ok: true, count: 0 };
@@ -75,26 +105,15 @@ export function verifyChain(file: string): VerifyResult {
     if (line.trim().length === 0) continue;
     const lineNo = i + 1;
 
-    let ev: ChainedEvent;
+    let ev: unknown;
     try {
-      ev = JSON.parse(line) as ChainedEvent;
+      ev = JSON.parse(line);
     } catch {
       return { ok: false, line: lineNo, reason: "malformed_json" };
     }
-    if (!ev || typeof ev !== "object" || typeof ev.hash !== "string" || typeof ev.prev !== "string") {
-      return { ok: false, line: lineNo, reason: "malformed_event" };
-    }
-    if (ev.seq !== expectedSeq) {
-      return { ok: false, line: lineNo, reason: "seq_mismatch", detail: `expected ${expectedSeq}, got ${ev.seq}` };
-    }
-    if (ev.prev !== expectedPrev) {
-      return { ok: false, line: lineNo, reason: "prev_mismatch" };
-    }
-    const recomputed = hashEvent(ev.prev, { seq: ev.seq, ts: ev.ts, session: ev.session, type: ev.type, data: ev.data });
-    if (recomputed !== ev.hash) {
-      return { ok: false, line: lineNo, reason: "hash_mismatch" };
-    }
-    expectedPrev = ev.hash;
+    const problem = checkEvent(ev, expectedSeq, expectedPrev);
+    if (problem) return { ok: false, line: lineNo, ...problem };
+    expectedPrev = (ev as ChainedEvent).hash;
     expectedSeq += 1;
     count += 1;
   }

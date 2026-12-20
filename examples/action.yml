@@ -1,0 +1,38 @@
+name: "RavenDevTrace policy check"
+description: "Verify the session hash chain and enforce an AI-change policy. Exits 1 on high-severity violations."
+
+inputs:
+  policy:
+    description: "Path to the JSON policy file"
+    required: false
+    default: "ai-policy.json"
+  session:
+    description: "Optional session id to check (defaults to every session in .ravendevtrace/sessions)"
+    required: false
+    default: ""
+  pubkey:
+    description: "Optional pinned public key (PEM) for verifying signed bundles"
+    required: false
+    default: ""
+  bundle:
+    description: "Optional path to a signed bundle to verify offline instead of scanning local sessions"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Verify signed bundle (optional)
+      if: inputs.bundle != ''
+      shell: bash
+      run: |
+        args=(verify "${{ inputs.bundle }}")
+        if [ -n "${{ inputs.pubkey }}" ]; then args+=(--pubkey "${{ inputs.pubkey }}"); fi
+        npx --yes ravendevtrace@latest "${args[@]}"
+    - name: Enforce policy
+      if: inputs.bundle == ''
+      shell: bash
+      run: |
+        args=(verify --policy "${{ inputs.policy }}")
+        if [ -n "${{ inputs.session }}" ]; then args+=(--session "${{ inputs.session }}"); fi
+        npx --yes ravendevtrace@latest "${args[@]}"
