@@ -1,22 +1,37 @@
 import fs from "node:fs";
 import path from "node:path";
-import { initProject, isInitialized, sessionFile, sessionsDir } from "./store/project.js";
+import { initProject, isInitialized, sessionFile, sessionsDir, setPaused } from "./store/project.js";
 import { appendEvent, verifyChain } from "./store/chain.js";
 import { EVENT_TYPES, isEventType } from "./schema/events.js";
+import { installClaudeCodeHooks } from "./adapters/install.js";
+import { handleClaudeCodeHook } from "./adapters/claude-code.js";
 
 export interface CliIO {
   cwd?: string;
   out?: (line: string) => void;
   err?: (line: string) => void;
+  /** Hook payload JSON (defaults to reading process.stdin synchronously). */
+  stdin?: string;
+}
+
+function readStdinSync(): string {
+  try {
+    return fs.readFileSync(0, "utf8");
+  } catch {
+    return "";
+  }
 }
 
 const HELP = `ravendevtrace — your AI agent's work, with receipts.
 
 Usage:
-  ravendevtrace init [--track]                     Create .ravendevtrace/ and add it to .gitignore
+  ravendevtrace init [--track] [--agent claude-code]
+                                              Create .ravendevtrace/, add it to .gitignore, optionally install agent hooks
+  ravendevtrace pause | resume                Stop or resume hook recording for this project
   ravendevtrace log --type <type> --data <json> [--session <id>]
                                               Append a hash-chained event to a session
-  ravendevtrace verify [file]                      Verify hash chain(s); exit 1 on tampering
+  ravendevtrace verify [file]                 Verify hash chain(s); exit 1 on tampering
+  ravendevtrace hook <agent>                  Read a hook payload from stdin and record it (fail-open)
 
 Event types:
   ${EVENT_TYPES.join(", ")}
@@ -43,9 +58,30 @@ function parseFlags(args: string[]): { _: string[]; flags: Record<string, string
   return { _: out, flags };
 }
 
-function cmdInit(flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void): number {
+function cmdInit(flags: Record<string, string | boolean>, cwd: string, out: (s: string) => void, err: (s: string) => void): number {
   const res = initProject(cwd, { track: flags.track === true });
   out(res.created ? "Initialized .ravendevtrace/ (sessions stored locally, redacted before disk)." : ".ravendevtrace/ already initialized.");
+  if (flags.agent !== undefined) {
+    if (flags.agent !== "claude-code") {
+      err(`Unknown agent: ${String(flags.agent)}. Supported: claude-code`);
+      return 2;
+    }
+    const r = installClaudeCodeHooks(cwd);
+    if (!r.ok) {
+      err(r.message);
+      return 1;
+    }
+    out(r.message);
+  }
+  return 0;
+}
+
+function cmdPause(paused: boolean, cwd: string, out: (s: string) => void, err: (s: string) => void): number {
+  if (!setPaused(cwd, paused)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return 1;
+  }
+  out(paused ? "Paused. Hooks will not record anything until `ravendevtrace resume`." : "Resumed. Hooks will record sessions again.");
   return 0;
 }
 
@@ -127,6 +163,26 @@ function cmdVerify(args: string[], cwd: string, out: (s: string) => void, err: (
   return failed === 0 ? 0 : 1;
 }
 
+function cmdHook(args: string[], cwd: string, io: CliIO, err: (s: string) => void): number {
+  const agent = args[0];
+  if (agent !== "claude-code") {
+    err(`Unknown agent: ${String(agent)}. Supported: claude-code`);
+    return 2;
+  }
+  const raw = io.stdin !== undefined ? io.stdin : readStdinSync();
+  if (!raw || raw.trim().length === 0) return 0;
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return 0;
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    return 0; // fail-open: never break the agent on a bad payload
+  }
+  handleClaudeCodeHook(payload, cwd);
+  return 0; // always fail-open
+}
+
 export function run(args: string[], io: CliIO = {}): number {
   const cwd = io.cwd ?? process.cwd();
   const out = io.out ?? ((s: string) => console.log(s));
@@ -143,11 +199,17 @@ export function run(args: string[], io: CliIO = {}): number {
   try {
     switch (cmd) {
       case "init":
-        return cmdInit(flags, cwd, out);
+        return cmdInit(flags, cwd, out, err);
+      case "pause":
+        return cmdPause(true, cwd, out, err);
+      case "resume":
+        return cmdPause(false, cwd, out, err);
       case "log":
         return cmdLog(flags, cwd, out, err);
       case "verify":
         return cmdVerify(positional.slice(1), cwd, out, err);
+      case "hook":
+        return cmdHook(positional.slice(1), cwd, io, err);
       default:
         err(`Unknown command: ${cmd}\n`);
         out(HELP);

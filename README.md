@@ -4,13 +4,36 @@
 
 A local-first, tamper-evident audit trail for AI-assisted software development. RavenDevTrace records what an AI coding agent did—prompts, tool calls, file changes, commands, tests, and decisions—in an append-only, hash-chained log that can be verified offline. Secrets are redacted before anything touches disk.
 
-> **Status: Phase 1 (early foundation).** The event store and core CLI are implemented. Agent integrations (Claude Code hooks), the drift detector, reports, and the MCP decision ledger are planned—see [ROADMAP.md](ROADMAP.md).
+> **Status: Phase 2 (early foundation).** The event store, core CLI, and the Claude Code hook adapter are implemented. The drift detector, reports, and the MCP decision ledger are planned—see [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
-- `ravendevtrace init` — creates `.ravendevtrace/` in your project and adds it to `.gitignore`
+- `ravendevtrace init [--agent claude-code]` — creates `.ravendevtrace/`, adds it to `.gitignore`, and optionally installs Claude Code hooks into `.claude/settings.json`
+- `ravendevtrace hook claude-code` — reads a Claude Code hook payload from stdin and records normalized events (fail-open)
+- `ravendevtrace pause` / `ravendevtrace resume` — stop or resume hook recording for the project
 - `ravendevtrace log` — appends a typed, redacted, hash-chained event to a session log
 - `ravendevtrace verify` — recomputes every hash and confirms the log has not been altered
+
+### Claude Code integration
+
+```bash
+ravendevtrace init --agent claude-code
+```
+
+This merges six hook entries into `.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`) without touching any existing settings or hooks. After that, every Claude Code session in the project is captured automatically:
+
+| Claude Code hook | Recorded events |
+|---|---|
+| `SessionStart` | *(no event)*—saves the model name and start source for the session |
+| `UserPromptSubmit` | `task.start` (prompt, agent, session id, permission mode, model if known) |
+| `PreToolUse` | `tool.pre` (tool name, path/command summary) |
+| `PostToolUse` | `tool.post` (with `durationMs`), plus `file.write` (Write/Edit, with +/- line stats), `file.read` (Read), `command.run` (Bash, exit code) |
+| `Stop` | `task.stop` (with the last assistant message); ignored while `stop_hook_active` is true |
+| `SessionEnd` | `task.stop` (with the end reason) |
+
+The project root is resolved from `CLAUDE_PROJECT_DIR` first, then the payload's `cwd`, then the hook's working directory—so the log still lands in the right project if the agent changes directory or enters a worktree.
+
+Tool events are only recorded while a task is active (a prompt has been submitted and no `Stop` has fired). Hooks always exit 0—if anything goes wrong, the error is appended to `.ravendevtrace/error.log` and the agent continues unaffected. While `.ravendevtrace/paused` exists (`ravendevtrace pause`), nothing is recorded.
 
 Every session is stored as plain JSONL at `.ravendevtrace/sessions/<session>.jsonl`. Nothing leaves your machine. There is no telemetry and no network code.
 
@@ -50,10 +73,13 @@ Without `npm link`, run the same commands as `node dist/bin.js <command>`.
 ## Commands
 
 ```
-ravendevtrace init [--track]                     Create .ravendevtrace/ and add it to .gitignore
+ravendevtrace init [--track] [--agent claude-code]
+                                                 Create .ravendevtrace/, add it to .gitignore, optionally install agent hooks
+ravendevtrace pause | resume                     Stop or resume hook recording for this project
 ravendevtrace log --type <type> --data <json> [--session <id>]
                                                  Append a hash-chained event to a session
 ravendevtrace verify [file]                      Verify hash chain(s); exit 1 on tampering
+ravendevtrace hook <agent>                       Read a hook payload from stdin and record it (fail-open)
 ```
 
 `--track` skips editing `.gitignore` if you want to commit the session logs. `verify` with no argument checks every session in the current project; `verify <file>` checks a single log from anywhere.
@@ -84,7 +110,7 @@ Exit codes: `0` success, `1` verification or project error, `2` invalid argument
 ## Development
 
 ```bash
-npm test          # 38 tests: canonical JSON, hash chain, redaction, CLI
+npm test          # 83 tests: canonical JSON, hash chain, redaction, CLI, pointer/installer, Claude Code hook
 npm run build     # TypeScript (strict) → dist/
 npm run dev -- --help
 ```
@@ -96,14 +122,16 @@ src/
   schema/events.ts       event types and guards
   store/canonical.ts     deterministic JSON for hashing
   store/chain.ts         hash chain, append, verify
-  store/project.ts       .ravendevtrace/ layout, init
+  store/project.ts       .ravendevtrace/ layout, init, active session pointer, pause marker
   redact/secrets.ts      write-time secret redaction
+  adapters/claude-code.ts  Claude Code hook payload → events (fail-open)
+  adapters/install.ts      merges hook entries into .claude/settings.json
 test/                    Vitest suites mirroring src/
 ```
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: a Claude Code hook adapter that captures sessions automatically.
+See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: the replay viewer and the "Unexpected Changes" drift detector.
 
 ## License
 
