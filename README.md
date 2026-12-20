@@ -4,12 +4,12 @@
 
 A local-first, tamper-evident audit trail for AI-assisted software development. RavenDevTrace records what an AI coding agent did—prompts, tool calls, file changes, commands, tests, and decisions—in an append-only, hash-chained log that can be verified offline. Secrets are redacted before anything touches disk.
 
-> **Status: Phase 6 (early foundation).** The event store, core CLI, Claude Code hook adapter, session viewer, "Unexpected Changes" drift detector, evidence-linked report, SVG receipt card, MCP decision ledger, and signed bundles with CI policy checks are implemented. A second agent adapter and npm distribution are planned—see [ROADMAP.md](ROADMAP.md).
+> **Status: Phase 7 (v0.1 feature-complete, pre-publish).** The event store, core CLI, Claude Code and Gemini CLI hook adapters, session viewer, "Unexpected Changes" drift detector, evidence-linked report, SVG receipt card, MCP decision ledger, and signed bundles with CI policy checks are implemented. The package is ready for `npm publish`—see [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
-- `ravendevtrace init [--agent claude-code]` — creates `.ravendevtrace/`, adds it to `.gitignore`, and optionally installs Claude Code hooks into `.claude/settings.json`
-- `ravendevtrace hook claude-code` — reads a Claude Code hook payload from stdin and records normalized events (fail-open)
+- `ravendevtrace init [--agent claude-code|gemini-cli]` — creates `.ravendevtrace/`, adds it to `.gitignore`, and optionally installs agent hooks into `.claude/settings.json` or `.gemini/settings.json`
+- `ravendevtrace hook <agent>` — reads a hook payload from stdin (`claude-code` or `gemini-cli`) and records normalized events (fail-open)
 - `ravendevtrace pause` / `ravendevtrace resume` — stop or resume hook recording for the project
 - `ravendevtrace log` — appends a typed, redacted, hash-chained event to a session log
 - `ravendevtrace verify` — recomputes every hash and confirms the log has not been altered
@@ -48,6 +48,25 @@ Tool events are only recorded while a task is active (a prompt has been submitte
 
 Every session is stored as plain JSONL at `.ravendevtrace/sessions/<session>.jsonl`. Nothing leaves your machine. There is no telemetry and no network code.
 
+### Gemini CLI integration
+
+```bash
+ravendevtrace init --agent gemini-cli
+```
+
+This merges six hook entries into `.gemini/settings.json` (`SessionStart`, `BeforeAgent`, `BeforeTool`, `AfterTool`, `AfterAgent`, `SessionEnd`) without touching any existing settings or hooks. Gemini CLI records the same normalized event schema as Claude Code, tagged `agent: "gemini-cli"`:
+
+| Gemini CLI hook | Recorded events |
+|---|---|
+| `SessionStart` | *(no event)*—saves the model name and start source for the session |
+| `BeforeAgent` | `task.start` (prompt, agent, session id, cwd, model if known) |
+| `BeforeTool` | `tool.pre` (tool name, path/command summary) |
+| `AfterTool` | `tool.post`, plus `file.write` (`write_file`, `replace`), `file.read` (`read_file`), `command.run` (`run_shell_command`, exit code from the response) |
+| `AfterAgent` | `task.stop` (with the final response as `lastMessage`); ignored while `stop_hook_active` is true. If the response claims tests pass, a `claim` event is recorded before it. |
+| `SessionEnd` | `task.stop` (with the end reason) |
+
+The project root is resolved from `GEMINI_PROJECT_DIR` first, then the payload's `cwd`, then the hook's working directory. Tool names captured: `read_file`, `write_file`, `replace`, `run_shell_command` (other tools are still recorded as `tool.pre`/`tool.post`). Project hooks in `.gemini/settings.json` are fingerprinted by Gemini CLI, so it may ask you to trust them once after install.
+
 ## Quick start
 
 Requires Node.js 20 or later.
@@ -57,6 +76,8 @@ Requires Node.js 20 or later.
 npm install
 npm run build
 npm link            # optional: makes `ravendevtrace` available globally
+
+# Or, once published: npm install -g ravendevtrace
 
 ravendevtrace init
 ravendevtrace log --session s1 --type task.start --data '{"prompt":"add a login API","agent":"claude-code"}'
@@ -84,13 +105,13 @@ Without `npm link`, run the same commands as `node dist/bin.js <command>`.
 ## Commands
 
 ```
-ravendevtrace init [--track] [--agent claude-code]
+ravendevtrace init [--track] [--agent claude-code|gemini-cli]
                                                  Create .ravendevtrace/, add it to .gitignore, optionally install agent hooks
 ravendevtrace pause | resume                     Stop or resume hook recording for this project
 ravendevtrace log --type <type> --data <json> [--session <id>]
                                                  Append a hash-chained event to a session
 ravendevtrace verify [file]                      Verify hash chain(s); exit 1 on tampering
-ravendevtrace hook <agent>                       Read a hook payload from stdin and record it (fail-open)
+ravendevtrace hook <agent>                       Read a hook payload from stdin (claude-code | gemini-cli; fail-open)
 ravendevtrace show [session] [--last] [--json]   Show a session timeline (defaults to the newest session)
 ravendevtrace scope [session] [--last] [--task <text>] [--json]
                                                  Detect unexpected changes; exit 2 on a high finding
@@ -243,7 +264,7 @@ Ready-to-copy files live in [`examples/`](examples): `ai-policy.json`, a composi
 ## Development
 
 ```bash
-npm test          # 280 tests: canonical JSON, hash chain, redaction, CLI, hooks, show, scope detector, report, receipt, ledger, MCP, bundles, policy
+npm test          # 307 tests: canonical JSON, hash chain, redaction, CLI, hooks (Claude Code + Gemini CLI), show, scope detector, report, receipt, ledger, MCP, bundles, policy
 npm run build     # TypeScript (strict) → dist/
 npm run dev -- --help
 ```
@@ -264,7 +285,8 @@ src/
   bundle/bundle.ts       signed bundle creation and offline verification
   policy/policy.ts       JSON policy validation, glob matching, rule evaluation
   adapters/claude-code.ts  Claude Code hook payload → events (fail-open)
-  adapters/install.ts      merges hook entries into .claude/settings.json
+  adapters/gemini-cli.ts   Gemini CLI hook payload → events (fail-open)
+  adapters/install.ts      merges hook entries into .claude/ or .gemini/settings.json
   detectors/scope.ts     task scope extraction and the Unexpected Changes rules
   report/model.ts        report model: files, tests, claims/badges, decisions, approvals, findings
   report/html.ts         self-contained offline HTML renderer
@@ -275,7 +297,7 @@ test/                    Vitest suites mirroring src/
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: a second agent adapter (Codex or Gemini CLI) and npm distribution.
+See [ROADMAP.md](ROADMAP.md) for the full plan. The v0.1 loop is complete; next up is publishing to npm and sharing it. See [RELEASING.md](RELEASING.md) for the publish checklist.
 
 ## License
 

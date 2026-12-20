@@ -3,8 +3,9 @@ import path from "node:path";
 import { initProject, isInitialized, sessionFile, sessionsDir, setPaused } from "./store/project.js";
 import { appendEvent, verifyChain } from "./store/chain.js";
 import { EVENT_TYPES, isEventType } from "./schema/events.js";
-import { installClaudeCodeHooks } from "./adapters/install.js";
+import { installClaudeCodeHooks, installGeminiHooks } from "./adapters/install.js";
 import { handleClaudeCodeHook } from "./adapters/claude-code.js";
+import { handleGeminiHook } from "./adapters/gemini-cli.js";
 import { listSessions, resolveSession, sessionExists, loadSessionEvents } from "./store/sessions.js";
 import { analyzeScope, hasHighFinding } from "./detectors/scope.js";
 import { buildReport } from "./report/model.js";
@@ -37,13 +38,13 @@ function readStdinSync(): string {
 const HELP = `ravendevtrace — your AI agent's work, with receipts.
 
 Usage:
-  ravendevtrace init [--track] [--agent claude-code]
+  ravendevtrace init [--track] [--agent claude-code|gemini-cli]
                                               Create .ravendevtrace/, add it to .gitignore, optionally install agent hooks
   ravendevtrace pause | resume                Stop or resume hook recording for this project
   ravendevtrace log --type <type> --data <json> [--session <id>]
                                               Append a hash-chained event to a session
   ravendevtrace verify [file]                 Verify hash chain(s); exit 1 on tampering
-  ravendevtrace hook <agent>                  Read a hook payload from stdin and record it (fail-open)
+  ravendevtrace hook <agent>                  Read a hook payload from stdin and record it (claude-code | gemini-cli)
   ravendevtrace show [session] [--last] [--json]
                                               Show a session timeline (defaults to the newest session)
   ravendevtrace scope [session] [--last] [--task <text>] [--json]
@@ -94,11 +95,13 @@ function cmdInit(flags: Record<string, string | boolean>, cwd: string, out: (s: 
   const res = initProject(cwd, { track: flags.track === true });
   out(res.created ? "Initialized .ravendevtrace/ (sessions stored locally, redacted before disk)." : ".ravendevtrace/ already initialized.");
   if (flags.agent !== undefined) {
-    if (flags.agent !== "claude-code") {
-      err(`Unknown agent: ${String(flags.agent)}. Supported: claude-code`);
+    let r: { ok: boolean; message: string };
+    if (flags.agent === "claude-code") r = installClaudeCodeHooks(cwd);
+    else if (flags.agent === "gemini-cli") r = installGeminiHooks(cwd);
+    else {
+      err(`Unknown agent: ${String(flags.agent)}. Supported: claude-code, gemini-cli`);
       return 2;
     }
-    const r = installClaudeCodeHooks(cwd);
     if (!r.ok) {
       err(r.message);
       return 1;
@@ -386,8 +389,8 @@ function cmdBundle(
 
 function cmdHook(args: string[], cwd: string, io: CliIO, err: (s: string) => void): number {
   const agent = args[0];
-  if (agent !== "claude-code") {
-    err(`Unknown agent: ${String(agent)}. Supported: claude-code`);
+  if (agent !== "claude-code" && agent !== "gemini-cli") {
+    err(`Unknown agent: ${String(agent)}. Supported: claude-code, gemini-cli`);
     return 2;
   }
   const raw = io.stdin !== undefined ? io.stdin : readStdinSync();
@@ -400,7 +403,8 @@ function cmdHook(args: string[], cwd: string, io: CliIO, err: (s: string) => voi
   } catch {
     return 0; // fail-open: never break the agent on a bad payload
   }
-  handleClaudeCodeHook(payload, cwd);
+  if (agent === "gemini-cli") handleGeminiHook(payload, cwd);
+  else handleClaudeCodeHook(payload, cwd);
   return 0; // always fail-open
 }
 
