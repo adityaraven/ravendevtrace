@@ -4,7 +4,7 @@
 
 A local-first, tamper-evident audit trail for AI-assisted software development. RavenDevTrace records what an AI coding agent did—prompts, tool calls, file changes, commands, tests, and decisions—in an append-only, hash-chained log that can be verified offline. Secrets are redacted before anything touches disk.
 
-> **Status: Phase 7 (v0.1 feature-complete, pre-publish).** The event store, core CLI, Claude Code and Gemini CLI hook adapters, session viewer, "Unexpected Changes" drift detector, evidence-linked report, SVG receipt card, MCP decision ledger, and signed bundles with CI policy checks are implemented. The package is ready for `npm publish`—see [ROADMAP.md](ROADMAP.md).
+> **Status: v0.1.0 published on npm.** The event store, core CLI, Claude Code and Gemini CLI hook adapters, session viewer, "Unexpected Changes" drift detector, evidence-linked report, SVG receipt card, MCP decision ledger, and signed bundles with CI policy checks are implemented. See [ROADMAP.md](ROADMAP.md) for what's next.
 
 ## What works today
 
@@ -72,12 +72,11 @@ The project root is resolved from `GEMINI_PROJECT_DIR` first, then the payload's
 Requires Node.js 20 or later.
 
 ```bash
-# From the repo root
-npm install
-npm run build
-npm link            # optional: makes `ravendevtrace` available globally
+npm install -g ravendevtrace   # installs the `ravendevtrace` command
+# or without installing: npx ravendevtrace <command>
 
-# Or, once published: npm install -g ravendevtrace
+# From a clone of the repo instead:
+# npm install && npm run build && npm link
 
 ravendevtrace init
 ravendevtrace log --session s1 --type task.start --data '{"prompt":"add a login API","agent":"claude-code"}'

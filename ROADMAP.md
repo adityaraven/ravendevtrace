@@ -5,7 +5,7 @@
 
 Environment checked on this machine: Node v20.10.0, git 2.40.0, no python3. Everything below uses a **Node + TypeScript** stack.
 
-> **Status (2026-12-20):** Phases 1–7 are implemented and merged into `main`; v0.1 is feature-complete and release-verified (`npm pack` → clean install → 26-check smoke run). Phase 0 (validation) was skipped in favor of building first. What remains is distribution: `npm publish` and the sharing checklist in [RELEASING.md](RELEASING.md).
+> **Status (2026-12-20):** Phases 1–7 are implemented and merged into `main`; `ravendevtrace@0.1.0` is published on npm and verified from a clean install (26-check smoke run). Phase 0 (validation) was skipped in favor of building first. What remains is distribution: the sharing checklist in [RELEASING.md](RELEASING.md).
 
 ---
 
