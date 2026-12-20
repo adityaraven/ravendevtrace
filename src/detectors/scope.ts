@@ -117,7 +117,7 @@ const SENSITIVE_PATH_RES: RegExp[] = [
   /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|go\.sum|Gemfile\.lock)$/i,
 ];
 
-const TEST_CMD_RE =
+export const TEST_CMD_RE =
   /\b(vitest|jest|mocha|ava|tap|npm\s+(run\s+)?test|yarn\s+(run\s+)?test|pnpm\s+(run\s+)?test|bun\s+test|pytest|py\.test|tox|unittest|mvn\s+([^\s]+\s+)*test|gradle(w)?\s+test|go\s+test|cargo\s+test|dotnet\s+test|rspec|rake\s+test|phpunit|ctest|make\s+test|npx\s+(vitest|jest)|node\s+--test)\b/i;
 
 const CLAIM_TESTS_PASS_RE =
