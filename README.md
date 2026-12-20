@@ -4,7 +4,7 @@
 
 A local-first, tamper-evident audit trail for AI-assisted software development. RavenDevTrace records what an AI coding agent did—prompts, tool calls, file changes, commands, tests, and decisions—in an append-only, hash-chained log that can be verified offline. Secrets are redacted before anything touches disk.
 
-> **Status: Phase 5 (early foundation).** The event store, core CLI, Claude Code hook adapter, session viewer, "Unexpected Changes" drift detector, evidence-linked report, SVG receipt card, and the MCP decision ledger are implemented. Signed bundles and CI policy checks are planned—see [ROADMAP.md](ROADMAP.md).
+> **Status: Phase 6 (early foundation).** The event store, core CLI, Claude Code hook adapter, session viewer, "Unexpected Changes" drift detector, evidence-linked report, SVG receipt card, MCP decision ledger, and signed bundles with CI policy checks are implemented. A second agent adapter and npm distribution are planned—see [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
@@ -20,6 +20,10 @@ A local-first, tamper-evident audit trail for AI-assisted software development. 
 - `ravendevtrace decision add --rejected|--selected <text> --reason <why> [--path <p>]` — record a decision in the project-wide ledger
 - `ravendevtrace decision list [--query <text>] [--status selected|rejected] [--path <p>]` — search recorded decisions
 - `ravendevtrace mcp` — MCP server over stdio exposing the decision ledger to any MCP-capable agent
+- `ravendevtrace keygen [--force]` — generate an ed25519 signing keypair in `.ravendevtrace/keys/`
+- `ravendevtrace bundle --session <id> | --all [--out file]` — write a signed, offline-verifiable bundle of sessions
+- `ravendevtrace verify <bundle.json> [--pubkey key.pem]` — verify a signed bundle offline (signature, hashes, chains)
+- `ravendevtrace verify --policy <policy.json> [--session <id>]` — enforce a CI policy over session(s); exits 1 on a high-severity violation
 
 ### Claude Code integration
 
@@ -99,6 +103,13 @@ ravendevtrace decision add (--rejected|--selected) <text> --reason <why> [--path
 ravendevtrace decision list [--query <text>] [--status selected|rejected] [--path <p>] [--json]
                                                  Search recorded decisions
 ravendevtrace mcp                                Run the MCP decision-ledger server over stdio
+ravendevtrace keygen [--force]                   Generate an ed25519 signing keypair in .ravendevtrace/keys/
+ravendevtrace bundle (--session <id> | --all) [--out file]
+                                                 Write a signed, tamper-evident bundle of sessions
+ravendevtrace verify <bundle.json> [--pubkey public.pem]
+                                                 Verify a signed bundle offline
+ravendevtrace verify --policy <policy.json> [--session <id>]
+                                                 Enforce a policy over sessions; exit 1 on a high violation
 ```
 
 `--track` skips editing `.gitignore` if you want to commit the session logs. `verify` with no argument checks every session in the current project; `verify <file>` checks a single log from anywhere. `decision add` is idempotent: recording the same text with the same status twice returns the original event instead of appending a duplicate.
@@ -165,6 +176,49 @@ claude mcp add ravendevtrace -- ravendevtrace mcp
 
 The server only reads and appends inside `.ravendevtrace/`; it makes no network calls and never prints the log to stderr.
 
+### Signed bundles and CI policy (`keygen`, `bundle`, `verify`)
+
+A **bundle** packages one or more sessions into a single JSON file signed with ed25519, so anyone can verify it offline—without access to your `.ravendevtrace/` directory or your private key.
+
+```bash
+ravendevtrace keygen                                   # creates .ravendevtrace/keys/{private,public}.pem
+ravendevtrace bundle --session s1 --out bundle.json    # or --all for every session
+ravendevtrace verify bundle.json                       # works from any directory
+ravendevtrace verify bundle.json --pubkey public.pem   # pin the expected signer
+```
+
+The bundle holds `{ version, publicKey, manifest, sessions, signature }`. The signature is ed25519 over the canonical JSON of the manifest, which records each session's file name, event count, and SHA-256. `verify` checks the signature, that the manifest matches the bundled events, each session's SHA-256, and every session's hash chain. Editing a manifest field fails with `signature_invalid`; editing an event fails with `hash_mismatch`; a bundle re-signed by a different key fails `public_key_mismatch` when you pass `--pubkey`. The private key is written with owner-only permissions and `.ravendevtrace/keys/` is added to `.gitignore`.
+
+**Policy checks** let CI enforce rules over recorded sessions. Policies are JSON (no YAML dependency):
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "auth-needs-human",
+      "when": { "path_matches": ["src/auth/**", "**/auth/**"] },
+      "require": { "human_approval": true, "tests_passed_after_last_edit": true },
+      "severity": "high"
+    },
+    { "id": "no-new-deps", "forbid": { "rule": "new_dependency" }, "severity": "medium" },
+    { "id": "no-weakened-tests", "forbid": { "rule": "test_weakened" } }
+  ]
+}
+```
+
+```bash
+ravendevtrace verify --policy ai-policy.json                 # check every session
+ravendevtrace verify --policy ai-policy.json --session s1    # or just one
+```
+
+- `forbid: { rule }` fails when the scope detector reported that rule; `when.path_matches` (optional) limits it to matching files. Glob syntax: `**` crosses directories, `*` and `?` do not.
+- `require` demands `human_approval` (an `approval` event) and/or `tests_passed_after_last_edit` (a passing test run after the last file write). With `when.path_matches`, the rule only applies when a written file matches; without `when`, it applies to the whole session.
+- Policy rules default to `high` severity. High violations print `FAIL` and exit `1`; `medium`/`low` violations print `WARN` and exit `0`.
+- A session with a broken hash chain fails immediately.
+
+Ready-to-copy files live in [`examples/`](examples): `ai-policy.json`, a composite GitHub Action (`action.yml`), and an example PR workflow (`verify.yml`).
+
 ### Event types
 
 | Type | Meaning |
@@ -189,7 +243,7 @@ The server only reads and appends inside `.ravendevtrace/`; it makes no network 
 ## Development
 
 ```bash
-npm test          # 224 tests: canonical JSON, hash chain, redaction, CLI, hooks, show, scope detector, report, receipt, ledger, MCP
+npm test          # 280 tests: canonical JSON, hash chain, redaction, CLI, hooks, show, scope detector, report, receipt, ledger, MCP, bundles, policy
 npm run build     # TypeScript (strict) → dist/
 npm run dev -- --help
 ```
@@ -206,6 +260,9 @@ src/
   store/ledger.ts        project decision ledger: record, search, constraints, recent findings
   redact/secrets.ts      write-time secret redaction
   mcp/server.ts          JSON-RPC 2.0 MCP server over stdio (decision ledger tools)
+  bundle/keys.ts         ed25519 keypair generation, key ids, key loading
+  bundle/bundle.ts       signed bundle creation and offline verification
+  policy/policy.ts       JSON policy validation, glob matching, rule evaluation
   adapters/claude-code.ts  Claude Code hook payload → events (fail-open)
   adapters/install.ts      merges hook entries into .claude/settings.json
   detectors/scope.ts     task scope extraction and the Unexpected Changes rules
@@ -218,7 +275,7 @@ test/                    Vitest suites mirroring src/
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: signed bundles and CI policy checks.
+See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: a second agent adapter (Codex or Gemini CLI) and npm distribution.
 
 ## License
 

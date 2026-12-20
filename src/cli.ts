@@ -13,6 +13,9 @@ import { renderMarkdown } from "./report/markdown.js";
 import { renderReceiptSvg } from "./report/receipt.js";
 import { recordDecision, searchDecisions, DECISION_STATUSES, type DecisionStatus } from "./store/ledger.js";
 import { runMcpStream, runMcpSync } from "./mcp/server.js";
+import { loadPolicy, evaluatePolicy } from "./policy/policy.js";
+import { generateKeys, loadPrivateKeyPem, loadPublicKeyPem } from "./bundle/keys.js";
+import { createBundle, verifyBundle, type Bundle } from "./bundle/bundle.js";
 import type { ChainedEvent } from "./schema/events.js";
 
 export interface CliIO {
@@ -54,6 +57,13 @@ Usage:
   ravendevtrace decision list [--query <text>] [--status selected|rejected] [--path <p>] [--json]
                                               Search recorded decisions
   ravendevtrace mcp                           Run the MCP decision-ledger server over stdio
+  ravendevtrace verify [file] --policy <policy.json> [--session <id>]
+                                              Check sessions against a policy; exit 1 on a high violation
+  ravendevtrace verify <bundle.json> [--pubkey <public.pem>]
+                                              Verify a signed bundle offline; exit 1 on failure
+  ravendevtrace keygen [--force]              Create an ed25519 signing key in .ravendevtrace/keys/
+  ravendevtrace bundle (--session <id> | --all) [--out <file>]
+                                              Write a signed, tamper-evident bundle of sessions
 
 Event types:
   ${EVENT_TYPES.join(", ")}
@@ -183,6 +193,195 @@ function cmdVerify(args: string[], cwd: string, out: (s: string) => void, err: (
     }
   }
   return failed === 0 ? 0 : 1;
+}
+
+function tryReadBundle(file: string): Bundle | null {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "manifest" in parsed && "signature" in parsed) {
+      return parsed as Bundle;
+    }
+  } catch {
+    /* not a bundle */
+  }
+  return null;
+}
+
+function cmdVerifyDispatch(
+  args: string[],
+  flags: Record<string, string | boolean>,
+  cwd: string,
+  out: (s: string) => void,
+  err: (s: string) => void
+): number {
+  if (flags.policy !== undefined) return cmdVerifyPolicy(flags, cwd, out, err);
+  if (args.length > 0) {
+    const file = path.resolve(cwd, args[0]);
+    if (fs.existsSync(file)) {
+      const bundle = tryReadBundle(file);
+      if (bundle) return cmdVerifyBundle(args[0], bundle, cwd, flags, out, err);
+    }
+  }
+  return cmdVerify(args, cwd, out, err);
+}
+
+function cmdVerifyBundle(
+  label: string,
+  bundle: Bundle,
+  cwd: string,
+  flags: Record<string, string | boolean>,
+  out: (s: string) => void,
+  err: (s: string) => void
+): number {
+  let publicKeyPem: string | undefined;
+  if (flags.pubkey !== undefined) {
+    if (typeof flags.pubkey !== "string") {
+      err("--pubkey requires a file path.");
+      return 2;
+    }
+    const keyFile = path.resolve(cwd, flags.pubkey);
+    if (!fs.existsSync(keyFile)) {
+      err(`Public key not found: ${flags.pubkey}`);
+      return 1;
+    }
+    publicKeyPem = fs.readFileSync(keyFile, "utf8");
+  }
+  const res = verifyBundle(bundle, { publicKeyPem });
+  if (res.ok) {
+    out(`OK   ${label} (${res.sessions} session${res.sessions === 1 ? "" : "s"}, ${res.events} events, signed by ${res.keyId})`);
+    return 0;
+  }
+  err(`FAIL ${label}: ${res.reason}${res.detail ? ` (${res.detail})` : ""}`);
+  return 1;
+}
+
+function cmdVerifyPolicy(
+  flags: Record<string, string | boolean>,
+  cwd: string,
+  out: (s: string) => void,
+  err: (s: string) => void
+): number {
+  if (typeof flags.policy !== "string") {
+    err("--policy requires a file path.");
+    return 2;
+  }
+  const loaded = loadPolicy(path.resolve(cwd, flags.policy));
+  if (!loaded.ok) {
+    err(loaded.error);
+    return 1;
+  }
+  if (!isInitialized(cwd)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return 1;
+  }
+
+  let sessions: string[];
+  if (typeof flags.session === "string") {
+    if (!sessionExists(cwd, flags.session)) {
+      err(`Session not found: ${flags.session}`);
+      return 1;
+    }
+    sessions = [flags.session];
+  } else {
+    sessions = listSessions(cwd).map((s) => s.session);
+  }
+  if (sessions.length === 0) {
+    out("OK (no sessions yet)");
+    return 0;
+  }
+
+  let blocked = false;
+  for (const session of sessions) {
+    const chain = verifyChain(sessionFile(cwd, session));
+    if (!chain.ok) {
+      err(`FAIL ${session}: chain invalid at line ${chain.line}: ${chain.reason}`);
+      blocked = true;
+      continue;
+    }
+    const violations = evaluatePolicy(buildReport(cwd, session), loaded.policy);
+    if (violations.length === 0) {
+      out(`OK   ${session} (${chain.count} events, 0 policy violations)`);
+      continue;
+    }
+    for (const v of violations) {
+      const where = v.file ? ` ${v.file}` : "";
+      const ev = v.evidence.length ? ` (${v.evidence.map((n) => `#${n}`).join(", ")})` : "";
+      const line = `${session}: ${v.rule}${where}: ${v.message}${ev}`;
+      if (v.severity === "high") {
+        err(`FAIL ${line}`);
+        blocked = true;
+      } else {
+        out(`WARN ${line}`);
+      }
+    }
+  }
+  return blocked ? 1 : 0;
+}
+
+function cmdKeygen(
+  flags: Record<string, string | boolean>,
+  cwd: string,
+  out: (s: string) => void,
+  err: (s: string) => void
+): number {
+  if (!isInitialized(cwd)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return 1;
+  }
+  const res = generateKeys(cwd, { force: flags.force === true });
+  if (!res.ok) {
+    err(res.error);
+    return 1;
+  }
+  out(`Created ed25519 signing key ${res.keyId}`);
+  out(`  private: ${res.privateKeyPath} (keep this secret; gitignored)`);
+  out(`  public:  ${res.publicKeyPath}`);
+  out(res.publicKeyPem.trimEnd());
+  return 0;
+}
+
+function cmdBundle(
+  flags: Record<string, string | boolean>,
+  cwd: string,
+  out: (s: string) => void,
+  err: (s: string) => void
+): number {
+  if (!isInitialized(cwd)) {
+    err("No .ravendevtrace project found here. Run `ravendevtrace init` first.");
+    return 1;
+  }
+  const privateKeyPem = loadPrivateKeyPem(cwd);
+  const publicKeyPem = loadPublicKeyPem(cwd);
+  if (!privateKeyPem || !publicKeyPem) {
+    err("No signing keys found. Run `ravendevtrace keygen` first.");
+    return 1;
+  }
+
+  let sessions: string[];
+  if (flags.all === true) {
+    sessions = listSessions(cwd).map((s) => s.session);
+  } else if (typeof flags.session === "string") {
+    sessions = [flags.session];
+  } else {
+    err("Specify --session <id> or --all.");
+    return 2;
+  }
+  if (sessions.length === 0) {
+    err("No sessions to bundle.");
+    return 1;
+  }
+
+  const outFile = path.resolve(cwd, typeof flags.out === "string" ? flags.out : "ravendevtrace-bundle.json");
+  let bundle: Bundle;
+  try {
+    bundle = createBundle({ cwd, sessions, privateKeyPem, publicKeyPem });
+  } catch (e) {
+    err(`ravendevtrace: ${(e as Error).message}`);
+    return 1;
+  }
+  fs.writeFileSync(outFile, JSON.stringify(bundle, null, 2) + "\n", "utf8");
+  out(`Wrote ${outFile} (${bundle.sessions.length} session${bundle.sessions.length === 1 ? "" : "s"}, signed by ${bundle.manifest.keyId})`);
+  return 0;
 }
 
 function cmdHook(args: string[], cwd: string, io: CliIO, err: (s: string) => void): number {
@@ -505,7 +704,11 @@ export function run(args: string[], io: CliIO = {}): number {
       case "log":
         return cmdLog(flags, cwd, out, err);
       case "verify":
-        return cmdVerify(positional.slice(1), cwd, out, err);
+        return cmdVerifyDispatch(positional.slice(1), flags, cwd, out, err);
+      case "keygen":
+        return cmdKeygen(flags, cwd, out, err);
+      case "bundle":
+        return cmdBundle(flags, cwd, out, err);
       case "hook":
         return cmdHook(positional.slice(1), cwd, io, err);
       case "show":

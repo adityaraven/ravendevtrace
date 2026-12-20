@@ -1,0 +1,24 @@
+# Example workflow: run RavenDevTrace on every pull request.
+# Copy to .github/workflows/ravendevtrace.yml in your repository.
+#
+# The project must have `.ravendevtrace/` checked in (run `ravendevtrace init --track`)
+# or a signed bundle produced in an earlier job.
+name: RavenDevTrace
+
+on:
+  pull_request:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Enforce AI-change policy
+        uses: ./.github/actions/ravendevtrace
+        with:
+          policy: ai-policy.json
