@@ -4,7 +4,7 @@
 
 A local-first, tamper-evident audit trail for AI-assisted software development. RavenDevTrace records what an AI coding agent did—prompts, tool calls, file changes, commands, tests, and decisions—in an append-only, hash-chained log that can be verified offline. Secrets are redacted before anything touches disk.
 
-> **Status: Phase 4 (early foundation).** The event store, core CLI, Claude Code hook adapter, session viewer, "Unexpected Changes" drift detector, evidence-linked report, and SVG receipt card are implemented. The MCP decision ledger is planned—see [ROADMAP.md](ROADMAP.md).
+> **Status: Phase 5 (early foundation).** The event store, core CLI, Claude Code hook adapter, session viewer, "Unexpected Changes" drift detector, evidence-linked report, SVG receipt card, and the MCP decision ledger are implemented. Signed bundles and CI policy checks are planned—see [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
@@ -17,6 +17,9 @@ A local-first, tamper-evident audit trail for AI-assisted software development. 
 - `ravendevtrace scope [session]` — the "Unexpected Changes" detector: compares what the task asked for against what actually changed
 - `ravendevtrace report [session]` — self-contained offline HTML report (or `--format md` for PR comments) with Verified/Claimed badges linked to evidence
 - `ravendevtrace receipt [session]` — compact standalone SVG summary card
+- `ravendevtrace decision add --rejected|--selected <text> --reason <why> [--path <p>]` — record a decision in the project-wide ledger
+- `ravendevtrace decision list [--query <text>] [--status selected|rejected] [--path <p>]` — search recorded decisions
+- `ravendevtrace mcp` — MCP server over stdio exposing the decision ledger to any MCP-capable agent
 
 ### Claude Code integration
 
@@ -91,9 +94,14 @@ ravendevtrace report [session] [--last] [--out file] [--format html|md]
                                                  Evidence-linked report (offline HTML by default)
 ravendevtrace receipt [session] [--last] [--svg file]
                                                  Compact SVG summary card (stdout if --svg omitted)
+ravendevtrace decision add (--rejected|--selected) <text> --reason <why> [--path <p>]
+                                                 Record a decision in the project ledger
+ravendevtrace decision list [--query <text>] [--status selected|rejected] [--path <p>] [--json]
+                                                 Search recorded decisions
+ravendevtrace mcp                                Run the MCP decision-ledger server over stdio
 ```
 
-`--track` skips editing `.gitignore` if you want to commit the session logs. `verify` with no argument checks every session in the current project; `verify <file>` checks a single log from anywhere.
+`--track` skips editing `.gitignore` if you want to commit the session logs. `verify` with no argument checks every session in the current project; `verify <file>` checks a single log from anywhere. `decision add` is idempotent: recording the same text with the same status twice returns the original event instead of appending a duplicate.
 
 Exit codes: `0` success, `1` verification or project error, `2` invalid arguments (or, for `scope`, a high-severity finding).
 
@@ -130,6 +138,33 @@ ravendevtrace receipt --last --svg receipt.svg
 
 `ravendevtrace receipt` renders a compact SVG card (agent, model, task, files, test status, findings, Verified/Claimed/Rejected pills) for PR comments and sharing.
 
+### Decision ledger and MCP server (`decision`, `mcp`)
+
+AI agents forget why the codebase looks the way it does. RavenDevTrace keeps a project-wide **decision ledger**—a hash-chained session named `decisions`—so an agent can ask "what was already rejected, and for which files?" before repeating a mistake, and record new decisions as it goes.
+
+```bash
+ravendevtrace decision add --rejected "Session-based auth" --reason "stateless API needs JWT" --path src/auth/
+ravendevtrace decision add --selected "JWT with short-lived access tokens" --reason "stateless" --path src/auth/
+ravendevtrace decision list --query auth --status rejected
+```
+
+`ravendevtrace mcp` starts a newline-delimited JSON-RPC 2.0 server on stdio (protocol versions `2025-06-18`, `2025-03-26`, `2024-11-05`) that any MCP-capable agent can connect to. It exposes four tools:
+
+| Tool | What it does |
+|---|---|
+| `search_decisions` | Keyword search over decision text and reason, with optional `status` and `path` filters |
+| `get_constraints` | Rejected approaches (and approved ones) relevant to a file or directory; pathless decisions are treated as project-wide |
+| `record_decision` | Record a selected or rejected approach with a reason, written to the ledger |
+| `list_recent_findings` | Recent "Unexpected Changes" findings across all sessions, optionally filtered by `since` |
+
+Register it with Claude Code from the project root:
+
+```bash
+claude mcp add ravendevtrace -- ravendevtrace mcp
+```
+
+The server only reads and appends inside `.ravendevtrace/`; it makes no network calls and never prints the log to stderr.
+
 ### Event types
 
 | Type | Meaning |
@@ -154,7 +189,7 @@ ravendevtrace receipt --last --svg receipt.svg
 ## Development
 
 ```bash
-npm test          # 173 tests: canonical JSON, hash chain, redaction, CLI, hooks, show, scope detector, report, receipt
+npm test          # 224 tests: canonical JSON, hash chain, redaction, CLI, hooks, show, scope detector, report, receipt, ledger, MCP
 npm run build     # TypeScript (strict) → dist/
 npm run dev -- --help
 ```
@@ -168,7 +203,9 @@ src/
   store/chain.ts         hash chain, append, verify
   store/project.ts       .ravendevtrace/ layout, init, active session pointer, pause marker
   store/sessions.ts      session listing and resolution (newest / explicit / active)
+  store/ledger.ts        project decision ledger: record, search, constraints, recent findings
   redact/secrets.ts      write-time secret redaction
+  mcp/server.ts          JSON-RPC 2.0 MCP server over stdio (decision ledger tools)
   adapters/claude-code.ts  Claude Code hook payload → events (fail-open)
   adapters/install.ts      merges hook entries into .claude/settings.json
   detectors/scope.ts     task scope extraction and the Unexpected Changes rules
@@ -181,7 +218,7 @@ test/                    Vitest suites mirroring src/
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: the MCP decision ledger.
+See [ROADMAP.md](ROADMAP.md) for the full plan. Next up: signed bundles and CI policy checks.
 
 ## License
 
