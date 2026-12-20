@@ -22,9 +22,19 @@
     "ai",
     "audit",
     "claude-code",
+    "gemini-cli",
+    "mcp",
     "agent",
     "traceability"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adityaraven/ravendevtrace.git"
+  },
+  "homepage": "https://github.com/adityaraven/ravendevtrace#readme",
+  "bugs": {
+    "url": "https://github.com/adityaraven/ravendevtrace/issues"
+  },
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^26.6.12",
